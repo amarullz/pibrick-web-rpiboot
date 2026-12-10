@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#0b0d12">
+  <meta name="description" content="Browser-based Raspberry Pi CM5 USB boot utility.">
+  <title>piBrick Web RPIBoot</title>
+  <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+  <script type="module" src="src/main.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="top">
+      <a class="brand" href="./" aria-label="piBrick Web RPIBoot">
+        <img src="assets/pibrick-logo.svg" alt="piBrick logo"><span><b>Web RPIBoot</b></span>
+      </a>
+      <span class="version">BROWSER USB BOOT</span>
+    </header>
+
+    <section class="intro">
+      <div class="eyebrow">COMPUTE MODULE 5</div>
+      <h1>Boot CM5 into<br><span>USB mass storage.</span></h1>
+      <p>Run the Raspberry Pi USB boot process directly from your browser. No rpiboot installation required.</p>
+    </section>
+
+    <section class="panel">
+      <div class="device-line">
+        <div class="device-icon" aria-hidden="true">⌁</div>
+        <div class="device-copy">
+          <strong id="device-title">No device connected</strong>
+          <span id="device-detail">Connect your CM5 in USB boot mode.</span>
+        </div>
+        <span id="status" class="status" data-state="idle">IDLE</span>
+      </div>
+      <div class="actions">
+        <button type="button" id="start" class="primary">Connect</button>
+        <button type="button" id="stop" class="secondary" disabled>Stop</button>
+      </div>
+    </section>
+
+    <div id="boot-modal" class="modal-backdrop" hidden>
+      <section class="stage-modal" role="dialog" aria-modal="true" aria-labelledby="boot-title" aria-describedby="boot-description">
+        <div class="modal-icon" aria-hidden="true">⌁</div>
+        <div class="modal-eyebrow">USB BOOT MODE</div>
+        <h2 id="boot-title">Prepare your CM5</h2>
+        <p id="boot-description">Put the Compute Module 5 into USB boot mode before connecting.</p>
+        <div class="guide-tabs" role="tablist" aria-label="Board type">
+          <button type="button" class="guide-tab active" role="tab" aria-selected="true" data-guide="pibrick">piBrick</button>
+          <button type="button" class="guide-tab" role="tab" aria-selected="false" data-guide="io">CM5 IO Board</button>
+        </div>
+        <div id="guide-pibrick" class="guide-content">
+          <ol class="stage-steps">
+            <li>Press and hold the top-right nRPIBOOT button.</li>
+            <li>Switch the piBrick power on while continuing to hold the button.</li>
+            <li>Press the top-left power button to start the CM5.</li>
+            <li>Release the nRPIBOOT button after the board starts.</li>
+          </ol>
+        </div>
+        <div id="guide-io" class="guide-content" hidden>
+          <ol class="stage-steps">
+            <li>Set the CM5 IO Board nRPIBOOT jumper or switch to the boot position.</li>
+            <li>Connect the USB data cable to the host computer.</li>
+            <li>Power on the IO Board while nRPIBOOT is asserted.</li>
+            <li>Follow the board's hardware guide for the exact jumper or switch procedure for your revision.</li>
+          </ol>
+        </div>
+        <p class="guide-tip">Use a USB data cable and keep the CM5 connected and powered throughout the process.</p>
+        <button type="button" id="boot-connect" class="primary modal-primary">Connect</button>
+        <p class="modal-note">The browser will ask you to select the Raspberry Pi USB boot device.</p>
+      </section>
+    </div>
+
+    <div id="stage-modal" class="modal-backdrop" hidden>
+    <section class="stage-modal" role="dialog" aria-modal="true" aria-labelledby="stage-title" aria-describedby="stage-description">
+      <div class="modal-icon" aria-hidden="true">↻</div>
+      <div class="modal-eyebrow">SECOND STAGE REQUIRED</div>
+      <h2 id="stage-title">Reconnect the CM5</h2>
+      <p id="stage-description">The first-stage bootloader has been sent. The CM5 is now restarting and will appear as a new USB device.</p>
+      <ol class="stage-steps">
+        <li>Wait for the CM5 to disconnect and re-enumerate.</li>
+        <li>When the new Raspberry Pi USB device appears, click the button below and select it in the browser prompt.</li>
+      </ol>
+      <button type="button" id="stage-connect" class="primary">Connect second-stage device</button>
+      <p class="modal-note">Keep the CM5 powered and connected. Do not click the main Connect &amp; Start button again.</p>
+    </section>
+  </div>
+
+    <div id="success-modal" class="modal-backdrop" hidden>
+      <section class="stage-modal success-modal" role="dialog" aria-modal="true" aria-labelledby="success-title" aria-describedby="success-description">
+        <div class="success-mark" aria-hidden="true">✓</div>
+        <div class="modal-eyebrow">RPIBOOT SESSION FINISHED</div>
+        <h2 id="success-title">Boot files sent</h2>
+        <p id="success-description">The file-server session has ended. Your computer should now detect the CM5 eMMC as a USB mass-storage drive.</p>
+        <ol class="stage-steps">
+          <li>Check that the eMMC drive appears in your operating system.</li>
+          <li>Open Raspberry Pi Imager or balenaEtcher to flash an operating system if needed.</li>
+        </ol>
+        <button type="button" id="success-close" class="primary modal-primary">Close</button>
+        <p class="modal-note">Web RPIBoot does not flash the eMMC itself.</p>
+      </section>
+    </div>
+
+  <section class="log-panel">
+      <div class="log-head">
+        <div><span class="live-dot"></span><strong>Boot log</strong><span id="log-count">0 entries</span></div>
+        <div class="log-actions">
+          <button type="button" id="copy" class="text-button">Copy</button>
+          <button type="button" id="clear" class="text-button">Clear</button>
+        </div>
+      </div>
+      <div id="log" class="log" role="log" aria-live="polite" aria-label="RPIBoot log">
+        <div class="log-entry info"><time>00:00:00</time><span>Web RPIBoot ready. Waiting for user action.</span></div>
+      </div>
+    </section>
+    <div class="upstream-link">
+      <a href="https://github.com/raspberrypi/usbboot" target="_blank" rel="noopener noreferrer">Based on Raspberry Pi usbboot ↗</a>
+    </div>
+
+    <footer class="site-footer">
+      <nav class="footer-links" aria-label="piBrick resources">
+        <a href="https://amarullz.com" target="_blank" rel="noopener noreferrer">&copy; 2026 amarullz.com</a>
+        <a href="https://pibrick.net" target="_blank" rel="noopener noreferrer">piBrick Website</a>
+        <a href="https://github.com/amarullz/piBrick/wiki/Installing-CM5-eMMC-OS" target="_blank" rel="noopener noreferrer">Installing CM5 eMMC OS</a>
+        <a href="https://serial.pibrick.net" target="_blank" rel="noopener noreferrer">Web Serial Monitor</a>
+        <a href="https://github.com/amarullz/pibrick-web-rpiboot" target="_blank" rel="noopener noreferrer">Web RPIBoot on GitHub</a>
+      </nav>
+    </footer>
+  </main>
+</body>
+</html>

@@ -1,0 +1,88 @@
+import { bulkWrite, bulkReadControl } from "./usb.js";
+
+const MAX_PATH = 256;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function cString(bytes) {
+  const end = bytes.indexOf(0);
+  return decoder.decode(end < 0 ? bytes : bytes.subarray(0, end));
+}
+function makeBootMessage(length) {
+  const message = new Uint8Array(24);
+  new DataView(message.buffer).setInt32(0, length, true);
+  return message; // 20-byte signature remains zero for unsigned boot.
+}
+function makeFileMessage(command, filename = "") {
+  const message = new Uint8Array(4 + MAX_PATH);
+  new DataView(message.buffer).setInt32(0, command, true);
+  message.set(encoder.encode(filename).subarray(0, MAX_PATH - 1), 4);
+  return message;
+}
+function findFile(files, filename) {
+  const safe = filename.replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
+  if (safe.includes("..")) return null;
+  return files.get(`2712/${safe}`) || files.get(safe) || null;
+}
+
+export async function sendSecondStage(ctx, bootcode, logger) {
+  logger.log(`Preparing CM5 second stage (${bootcode.byteLength.toLocaleString()} bytes).`);
+  await bulkWrite(ctx, makeBootMessage(bootcode.byteLength));
+  await bulkWrite(ctx, bootcode);
+  logger.log("bootcode5.bin transferred; waiting for ROM response.", "success");
+  try {
+    const response = await bulkReadControl(ctx.device, 4);
+    const status = new DataView(response.buffer, response.byteOffset, 4).getInt32(0, true);
+    if (status !== 0) throw new Error(`Boot ROM returned status 0x${status.toString(16)}.`);
+    logger.log("Boot ROM accepted second-stage bootloader.", "success");
+  } catch (error) {
+    // The ROM is allowed to disconnect before returning the status.
+    if (ctx.device.open) logger.log(`No final ROM status (${error.message}); device may be re-enumerating.`, "warn");
+  }
+}
+
+export async function serveFiles(ctx, files, logger, signal) {
+  logger.log("Second-stage file server started.");
+  while (!signal.aborted) {
+    let raw;
+    try { raw = await bulkReadControl(ctx.device, 4 + MAX_PATH); }
+    catch (e) { logger.log(`USB device disconnected or file-server read ended: ${e.message}`, "warn"); break; }
+    if (raw.byteLength !== 4 + MAX_PATH) throw new Error(`Unexpected file-server message size: ${raw.byteLength}`);
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    const command = view.getInt32(0, true);
+    const filename = cString(raw.subarray(4));
+    const names = ["GetFileSize", "ReadFile", "Done"];
+    if (command < 0 || command > 2) throw new Error(`Unknown RPIBOOT file-server command ${command}`);
+    logger.log(`${names[command]}: ${filename || "(empty)"}`);
+
+    if (!filename) {
+      await bulkWrite(ctx, new Uint8Array());
+      break;
+    }
+    if (filename.startsWith("*")) {
+      logger.log(`Device metadata: ${filename}`, "info");
+      await bulkWrite(ctx, new Uint8Array());
+      continue;
+    }
+    if (command === 2) break;
+
+    const file = findFile(files, filename);
+    if (!file) {
+      logger.log(`Requested file not found in bootfiles.bin: ${filename}`, "error");
+      await bulkWrite(ctx, new Uint8Array());
+      continue;
+    }
+    if (command === 0) {
+      const ready = await ctx.device.controlTransferOut({
+        requestType: "vendor", recipient: "device", request: 0,
+        value: file.byteLength & 0xffff, index: (file.byteLength >>> 16) & 0xffff
+      });
+      if (ready.status !== "ok") throw new Error(`Could not return size for ${filename}: ${ready.status}`);
+      logger.log(`${filename}: ${file.byteLength.toLocaleString()} bytes`);
+    } else if (command === 1) {
+      await bulkWrite(ctx, file);
+      logger.log(`Sent ${filename} (${file.byteLength.toLocaleString()} bytes).`, "success");
+    }
+  }
+  logger.log("RPIBOOT file server stopped.");
+}
