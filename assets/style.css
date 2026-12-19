@@ -40,3 +40,44 @@
 .modal-primary{width:100%;min-height:46px}
 .success-mark{width:48px;height:48px;display:grid;place-items:center;border-radius:50%;background:#173c2d;border:1px solid #286448;color:var(--green);font-size:27px;font-weight:800;margin-bottom:18px}
 .success-modal .modal-eyebrow{color:var(--green)}
+
+
+/* EEPROM boot-order editor (independent of the mass-storage workflow) */
+#edit-boot-order{flex:1}
+.modal-secondary{width:100%;margin-top:8px}
+.boot-order-modal{width:min(520px,100%);max-height:min(90vh,820px);overflow:auto}
+.editor-tabs{display:flex;gap:7px;margin:20px 0 14px;padding:4px;border-radius:10px;background:#0d131d}
+.editor-tab{flex:1;background:transparent;color:var(--muted);padding:9px 8px;border:1px solid transparent;font-size:10px;letter-spacing:.04em}
+.editor-tab.active{background:#24364a;border-color:#3a5876;color:#eaf4ff}
+.boot-order-list{display:grid;gap:8px}
+.boot-order-item{display:flex;align-items:center;gap:12px;padding:11px 12px;background:#0e1520;border:1px solid #29384b;border-radius:9px;cursor:grab;user-select:none}
+.boot-order-item.dragging{opacity:.4;border-style:dashed}
+.boot-order-item.drag-over{border-color:var(--accent);background:#17283a}
+.boot-order-item input{width:17px;height:17px;accent-color:var(--accent);margin:0}
+.drag-handle{font-size:22px;line-height:1;color:#78869a;cursor:grab}
+.boot-mode-name{font-size:13px;font-weight:650}
+.boot-order-preview{display:flex;align-items:center;justify-content:space-between;margin-top:14px;padding:11px 12px;border-radius:8px;background:#0b111a;color:var(--muted);font-size:11px}
+.boot-order-preview code,.editor-help code{color:#b9d9ff;font-family:ui-monospace,monospace}
+#boot-order-text[hidden],#boot-order-visual[hidden]{display:none}
+.text-editor-label{display:block;color:#b4c0d0;font-size:12px;margin:8px 0}
+#boot-order-config{width:100%;min-height:180px;resize:vertical;padding:13px;border:1px solid #35465d;border-radius:9px;background:#090c11;color:#dce5f1;font:13px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace}
+.editor-help{color:var(--muted);font-size:11px}
+.editor-error{color:var(--red)!important;background:#311d24;border:1px solid #63333a;border-radius:8px;padding:9px 11px;font-size:12px!important;margin-top:12px!important}
+.editor-notice{margin:14px 0!important;padding:10px 12px;border:1px solid #59472a;border-radius:8px;background:#2a2419;color:#e9bd72!important;font-size:11px!important}
+.editor-actions{display:flex;gap:9px;margin-top:14px}
+.editor-actions button{flex:1}
+@media(max-width:560px){.boot-order-item{padding:10px}.boot-order-modal{padding:20px}}
+
+/* EEPROM editor options (separate from the draggable boot-order list). */
+.boot-options{margin-top:12px;padding:12px;border:1px solid #29384b;border-radius:9px;background:#0e1520}
+.boot-option{display:flex;align-items:center;gap:10px;color:#dce5f1;font-size:13px;font-weight:650;cursor:pointer}
+.boot-option input{width:17px;height:17px;margin:0;accent-color:var(--accent)}
+
+
+/* Workflow progress */
+.workflow-progress{margin-top:18px;padding-top:15px;border-top:1px solid var(--line)}
+.workflow-progress[hidden]{display:none}
+.workflow-progress-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;color:var(--muted);font-size:11px}
+.workflow-progress-head strong{color:var(--accent);font-variant-numeric:tabular-nums}
+.workflow-progress-track{height:7px;overflow:hidden;border-radius:99px;background:#273244}
+.workflow-progress-bar{height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,#65aef2,#8bc5ff);transition:width .35s ease}

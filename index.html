@@ -21,8 +21,8 @@
 
     <section class="intro">
       <div class="eyebrow">COMPUTE MODULE 5</div>
-      <h1>Boot CM5 into<br><span>USB mass storage.</span></h1>
-      <p>Run the Raspberry Pi USB boot process directly from your browser. No rpiboot installation required.</p>
+      <h1>Boot CM5 into<br><span>USB mode.</span></h1>
+      <p>Run Raspberry Pi USB boot and EEPROM recovery workflows directly from your browser. No rpiboot installation required.</p>
     </section>
 
     <section class="panel">
@@ -35,8 +35,12 @@
         <span id="status" class="status" data-state="idle">IDLE</span>
       </div>
       <div class="actions">
-        <button type="button" id="start" class="primary">Connect</button>
-        <button type="button" id="stop" class="secondary" disabled>Stop</button>
+        <button type="button" id="start" class="primary">Init Mass Storage</button>
+        <button type="button" id="edit-boot-order" class="secondary">Edit Boot Order</button>
+      </div>
+      <div id="workflow-progress" class="workflow-progress" hidden>
+        <div class="workflow-progress-head"><span id="workflow-progress-label">Preparing…</span><strong id="workflow-progress-value">0%</strong></div>
+        <div class="workflow-progress-track"><div id="workflow-progress-bar" class="workflow-progress-bar" role="progressbar" aria-label="Workflow progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div></div>
       </div>
     </section>
 
@@ -67,8 +71,79 @@
           </ol>
         </div>
         <p class="guide-tip">Use a USB data cable and keep the CM5 connected and powered throughout the process.</p>
-        <button type="button" id="boot-connect" class="primary modal-primary">Connect</button>
+        <button type="button" id="boot-connect" class="primary modal-primary">Start mass storage</button>
+        <button type="button" id="boot-cancel" class="secondary modal-secondary">Cancel</button>
         <p class="modal-note">The browser will ask you to select the Raspberry Pi USB boot device.</p>
+      </section>
+    </div>
+
+    <div id="eeprom-prepare-modal" class="modal-backdrop" hidden>
+      <section class="stage-modal" role="dialog" aria-modal="true" aria-labelledby="eeprom-prepare-title">
+        <div class="modal-icon" aria-hidden="true">⚙</div>
+        <div class="modal-eyebrow">EEPROM CONFIGURATION</div>
+        <h2 id="eeprom-prepare-title">Prepare your CM5</h2>
+        <p>Put the CM5 into USB boot mode. The browser will request USB access only when you open the editor preview.</p>
+        <div class="guide-tabs" role="tablist" aria-label="Board type for EEPROM tools">
+          <button type="button" class="guide-tab active" role="tab" aria-selected="true" data-eeprom-guide="pibrick">piBrick</button>
+          <button type="button" class="guide-tab" role="tab" aria-selected="false" data-eeprom-guide="io">CM5 IO Board</button>
+        </div>
+        <div id="eeprom-guide-pibrick" class="guide-content">
+          <ol class="stage-steps">
+            <li>Press and hold the top-right nRPIBOOT button.</li>
+            <li>Switch the piBrick power on while continuing to hold the button.</li>
+            <li>Press the top-left power button to start the CM5.</li>
+            <li>Release the nRPIBOOT button after the board starts.</li>
+          </ol>
+        </div>
+        <div id="eeprom-guide-io" class="guide-content" hidden>
+          <ol class="stage-steps">
+            <li>Set the CM5 IO Board nRPIBOOT jumper or switch to the boot position.</li>
+            <li>Connect the USB data cable to the host computer.</li>
+            <li>Power on the IO Board while nRPIBOOT is asserted.</li>
+            <li>Follow the board's hardware guide for your board revision.</li>
+          </ol>
+        </div>
+        <p class="guide-tip">EEPROM recovery uses a different USB boot workflow from the normal mass-storage feature.</p>
+        <button type="button" id="eeprom-prepare-connect" class="primary modal-primary">Open editor preview</button>
+        <button type="button" id="eeprom-prepare-cancel" class="secondary modal-secondary">Cancel</button>
+      </section>
+    </div>
+
+    <div id="boot-order-modal" class="modal-backdrop" hidden>
+      <section class="stage-modal boot-order-modal" role="dialog" aria-modal="true" aria-labelledby="boot-order-title">
+        <div class="modal-eyebrow">CM5 EEPROM</div>
+        <h2 id="boot-order-title">Edit Boot Order</h2>
+        <p>Arrange boot modes in priority order. Uncheck modes you do not want included.</p>
+        <div class="editor-tabs">
+          <button type="button" id="boot-order-visual-tab" class="editor-tab active">EDIT BOOT ORDER</button>
+          <button type="button" id="boot-order-text-tab" class="editor-tab">EDIT AS TEXT</button>
+        </div>
+        <div id="boot-order-visual" class="boot-order-view">
+          <div id="boot-order-list" class="boot-order-list">
+            <div class="boot-order-item" draggable="true" data-mode="emmc"><input type="checkbox" checked aria-label="Enable eMMC / SD Card"><span class="drag-handle" aria-hidden="true">⠿</span><span class="boot-mode-name">eMMC / SD Card</span></div>
+            <div class="boot-order-item" draggable="true" data-mode="nvme"><input type="checkbox" checked aria-label="Enable NVMe"><span class="drag-handle" aria-hidden="true">⠿</span><span class="boot-mode-name">NVMe</span></div>
+            <div class="boot-order-item" draggable="true" data-mode="usb"><input type="checkbox" checked aria-label="Enable USB"><span class="drag-handle" aria-hidden="true">⠿</span><span class="boot-mode-name">USB Mass Storage</span></div>
+            <div class="boot-order-item" draggable="true" data-mode="network"><input type="checkbox" aria-label="Enable Network"><span class="drag-handle" aria-hidden="true">⠿</span><span class="boot-mode-name">Network</span></div>
+          </div>
+          <div class="boot-order-preview"><span>BOOT_ORDER</span><code id="boot-order-value">0xf461</code></div>
+          <div class="boot-options">
+            <label class="boot-option"><input type="checkbox" id="boot-uart-enabled" checked><span>Boot UART</span></label>
+          </div>
+        </div>
+        <div id="boot-order-text" class="boot-order-view" hidden>
+          <label class="text-editor-label" for="boot-order-config">EEPROM configuration</label>
+          <textarea id="boot-order-config" spellcheck="false">[all]
+BOOT_UART=1
+POWER_OFF_ON_HALT=1
+BOOT_ORDER=0xf461</textarea>
+          <p class="editor-help">Edit the complete EEPROM configuration. The visual editor supports eMMC / SD, NVMe, USB and Network boot modes.</p>
+        </div>
+        <p id="boot-order-error" class="editor-error" role="alert" hidden></p>
+        <p class="editor-notice">Review your boot order before flashing. Keep the CM5 powered and connected throughout recovery.</p>
+        <div class="editor-actions">
+          <button type="button" id="boot-order-save" class="primary" disabled>Save &amp; Update EEPROM</button>
+          <button type="button" id="boot-order-cancel" class="secondary">Cancel</button>
+        </div>
       </section>
     </div>
 

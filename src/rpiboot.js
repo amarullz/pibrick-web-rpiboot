@@ -25,10 +25,59 @@ function findFile(files, filename) {
   return files.get(`2712/${safe}`) || files.get(safe) || null;
 }
 
+async function waitForUsbOperation(label, operation, logger, timeoutMs = 15000) {
+  logger.log(`${label}: started.`);
+  let timeoutId;
+  try {
+    const result = await Promise.race([
+      operation,
+      new Promise((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs} ms; USB operation may still be pending.`)), timeoutMs);
+      })
+    ]);
+    logger.log(`${label}: completed.`, "success");
+    return result;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function diagnosticBulkWrite(ctx, bytes, logger, label) {
+  const { device, outEndpoint } = ctx;
+  logger.log(`${label}: setting RPIBOOT transfer length to ${bytes.byteLength.toLocaleString()} bytes.`);
+  const ready = await waitForUsbOperation(
+    `${label} controlTransferOut(length=${bytes.byteLength})`,
+    device.controlTransferOut({
+      requestType: "vendor", recipient: "device", request: 0,
+      value: bytes.byteLength & 0xffff, index: (bytes.byteLength >>> 16) & 0xffff
+    }),
+    logger
+  );
+  if (ready.status !== "ok") throw new Error(`${label}: RPIBOOT length setup failed: ${ready.status}`);
+
+  let offset = 0;
+  const chunkSize = 16 * 1024;
+  while (offset < bytes.byteLength) {
+    const chunk = bytes.subarray(offset, Math.min(offset + chunkSize, bytes.byteLength));
+    const chunkLabel = `${label} bulk OUT ${offset.toLocaleString()}-${(offset + chunk.byteLength).toLocaleString()}`;
+    const result = await waitForUsbOperation(
+      chunkLabel,
+      device.transferOut(outEndpoint, chunk),
+      logger
+    );
+    if (result.status !== "ok" || result.bytesWritten !== chunk.byteLength) {
+      throw new Error(`${chunkLabel} failed: status=${result.status}, bytesWritten=${result.bytesWritten}`);
+    }
+    offset += result.bytesWritten;
+    logger.log(`${label}: ${offset.toLocaleString()}/${bytes.byteLength.toLocaleString()} bytes transferred.`);
+  }
+  return offset;
+}
+
 export async function sendSecondStage(ctx, bootcode, logger) {
   logger.log(`Preparing CM5 second stage (${bootcode.byteLength.toLocaleString()} bytes).`);
-  await bulkWrite(ctx, makeBootMessage(bootcode.byteLength));
-  await bulkWrite(ctx, bootcode);
+  await diagnosticBulkWrite(ctx, makeBootMessage(bootcode.byteLength), logger, "Boot message (24 bytes)");
+  await diagnosticBulkWrite(ctx, bootcode, logger, "Recovery binary");
   logger.log("bootcode5.bin transferred; waiting for ROM response.", "success");
   try {
     const response = await bulkReadControl(ctx.device, 4);
