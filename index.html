@@ -82,7 +82,7 @@
         <div class="modal-icon" aria-hidden="true">⚙</div>
         <div class="modal-eyebrow">EEPROM CONFIGURATION</div>
         <h2 id="eeprom-prepare-title">Prepare your CM5</h2>
-        <p>Put the CM5 into USB boot mode. The browser will request USB access only when you open the editor preview.</p>
+        <p>Put the CM5 into USB boot mode. The browser first transfers the recovery bootloader to your CM5. The boot-order editor opens when the first stage is complete.</p>
         <div class="guide-tabs" role="tablist" aria-label="Board type for EEPROM tools">
           <button type="button" class="guide-tab active" role="tab" aria-selected="true" data-eeprom-guide="pibrick">piBrick</button>
           <button type="button" class="guide-tab" role="tab" aria-selected="false" data-eeprom-guide="io">CM5 IO Board</button>
@@ -104,7 +104,7 @@
           </ol>
         </div>
         <p class="guide-tip">EEPROM recovery uses a different USB boot workflow from the normal mass-storage feature.</p>
-        <button type="button" id="eeprom-prepare-connect" class="primary modal-primary">Open editor preview</button>
+        <button type="button" id="eeprom-prepare-connect" class="primary modal-primary">Edit Boot Order Now</button>
         <button type="button" id="eeprom-prepare-cancel" class="secondary modal-secondary">Cancel</button>
       </section>
     </div>

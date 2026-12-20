@@ -13,6 +13,8 @@ let eepromDevice = null;
 let eepromRunning = false;
 let eepromAbortController = null;
 let workflowActive = false;
+let recovery5Bootcode = null;
+let eepromFirstStageReady = false;
 
 function updateActionButtons() {
   const busy = running || eepromRunning || workflowActive;
@@ -585,7 +587,7 @@ function downloadBinaryFile(bytes, filename, mimeType = "application/octet-strea
 }
 
 async function createPieepromUpdatePackage() {
-  setProgress(8, "Preparing EEPROM configuration…");
+  setProgress(78, "Preparing EEPROM configuration…");
   const config = getConfigForEepromImage();
   const configBytes = new TextEncoder().encode(config);
 
@@ -593,7 +595,7 @@ async function createPieepromUpdatePackage() {
   logger.log(`Configuration size: ${configBytes.byteLength} bytes.`);
   logger.log(`Base image: ${EEPROM_BASE_IMAGE_URL}`);
 
-  setProgress(18, "Downloading official EEPROM image…");
+  setProgress(80, "Downloading official EEPROM image…");
   const response = await fetch(EEPROM_BASE_IMAGE_URL, { cache: "no-store" });
   if (!response.ok) {
     throw new Error(`Could not download base EEPROM image: HTTP ${response.status}.`);
@@ -602,7 +604,7 @@ async function createPieepromUpdatePackage() {
   const baseBytes = new Uint8Array(await response.arrayBuffer());
   logger.log(`Downloaded base EEPROM image (${baseBytes.byteLength.toLocaleString()} bytes).`);
 
-  setProgress(32, "Building and verifying EEPROM image…");
+  setProgress(84, "Building and verifying EEPROM image…");
   const generated = writeEepromConfigImage(baseBytes, configBytes);
   // Match the standard unsigned Raspberry Pi recovery5 digest format:
   // SHA-256 hex digest followed by a UTC Unix timestamp.
@@ -649,27 +651,16 @@ async function fetchRecoveryAsset(url, label, minimumSize = 1) {
   return bytes;
 }
 
-async function loadRecovery5Files(updatePackage) {
-  setProgress(42, "Downloading recovery boot files…");
+async function loadRecovery5Files(updatePackage, bootcode) {
+  setProgress(87, "Preparing recovery5 payloads…");
   const usbbootBase = "https://raw.githubusercontent.com/raspberrypi/usbboot/master/recovery5/";
-  // Match recovery.bin to the same default firmware release used as the
-  // source EEPROM image above. The usbboot firmware/2712 path is a symlink
-  // to the "latest" stream and raw.githubusercontent.com returns its link
-  // text rather than following it.
-  const eepromFirmwareBase = "https://raw.githubusercontent.com/raspberrypi/rpi-eeprom/master/firmware-2712/default/";
   const files = new Map();
 
-  const recoveryBin = await fetchRecoveryAsset(
-    eepromFirmwareBase + "recovery.bin",
-    "Raspberry Pi rpi-eeprom default recovery.bin",
-    16 * 1024
-  );
-  files.set("bootcode5.bin", recoveryBin);
-  logger.log(
-    `Loaded bootcode5.bin (${recoveryBin.byteLength.toLocaleString()} bytes) from ${eepromFirmwareBase}recovery.bin.`,
-    "success"
-  );
+  if (!(bootcode instanceof Uint8Array) || bootcode.byteLength < 16 * 1024) {
+    throw new Error("The recovery5 first-stage bootloader is not available. Restart Edit Boot Order and try again.");
+  }
 
+  files.set("bootcode5.bin", bootcode);
   const config = await fetchRecoveryAsset(
     usbbootBase + "config.txt",
     "official recovery5/config.txt",
@@ -678,17 +669,10 @@ async function loadRecovery5Files(updatePackage) {
   files.set("config.txt", config);
   logger.log(`Loaded config.txt (${config.byteLength.toLocaleString()} bytes).`, "success");
 
-  // The official recovery5 workflow uses pieeprom.bin + pieeprom.sig.
-  // recovery.dat belongs to the boot-partition update workflow and is not
-  // part of the recovery5 RPIBOOT payload; recovery5 does not ship it here.
   files.set("pieeprom.bin", updatePackage.image);
   files.set("pieeprom.sig", updatePackage.signature);
-
-  logger.log(
-    `Recovery5 payloads ready: ${[...files.keys()].join(", ")}.`,
-    "success"
-  );
-  return { files, bootcode: recoveryBin };
+  logger.log(`Recovery5 payloads ready: ${[...files.keys()].join(", ")}.`, "success");
+  return { files, bootcode };
 }
 
 function showEepromReconnectPrompt() {
@@ -702,126 +686,139 @@ function showEepromReconnectPrompt() {
 }
 
 async function runRecovery5Update() {
-  if (eepromRunning || running) return;
+  if (eepromRunning || running || !eepromFirstStageReady || !recovery5Bootcode) return;
+
   const button = $("boot-order-save");
-  const originalLabel = button.textContent;
-  workflowActive = true;
-  updateActionButtons();
-  setProgress(3, "Starting EEPROM recovery…");
   button.disabled = true;
+  button.textContent = "Connecting to recovery device…";
   eepromRunning = true;
+  workflowActive = true;
   eepromAbortController = new AbortController();
-  button.textContent = "Preparing recovery5…";
+  updateActionButtons();
+  setProgress(72, "Select the CM5 recovery device…");
+
+  // Invoke requestDevice immediately from the Save click gesture so the
+  // browser's WebUSB permission chooser is allowed to open.
+  let devicePromise;
+  try {
+    if (!("usb" in navigator)) throw new Error("WebUSB is unavailable. Use Chrome or Edge over HTTPS.");
+    devicePromise = navigator.usb.requestDevice({ filters: [{ vendorId: 0x0a5c }] });
+  } catch (error) {
+    devicePromise = Promise.reject(error);
+  }
+
+  $("boot-order-modal").hidden = true;
+  $("boot-order-error").hidden = true;
+  logger.log("Boot order saved. Requesting the recovery5 second-stage USB device…", "info");
 
   try {
-    if (!eepromDevice) throw new Error("No CM5 USB device is selected. Close the editor and open it again while the CM5 is in USB boot mode.");
-    if (!window.confirm("This will write the generated bootloader configuration to the CM5 EEPROM using Raspberry Pi recovery5. Keep the CM5 powered and connected throughout the update. Continue?")) {
-      logger.log("EEPROM update cancelled by user.", "warn");
-      eepromRunning = false;
-      workflowActive = false;
-      updateActionButtons();
-      hideProgress();
-      button.disabled = false;
-      button.textContent = originalLabel;
-      return;
-    }
+    eepromDevice = await devicePromise;
+    logger.log(`Selected recovery device: VID ${eepromDevice.vendorId.toString(16).padStart(4, "0")}, PID ${eepromDevice.productId.toString(16).padStart(4, "0")}, product="${eepromDevice.productName || "unknown"}"`, "success");
 
-    // Keep the live log visible while the update is running.
-    $("boot-order-modal").hidden = true;
-    $("eeprom-prepare-modal").hidden = true;
-    $("stage-modal").hidden = true;
-    $("success-modal").hidden = true;
-    $("boot-order-error").hidden = true;
-    logger.log("EEPROM editor closed; processing details are shown in the live log.", "info");
-
+    const secondStage = await openBootDevice(eepromDevice, logger);
+    setProgress(78, "Preparing EEPROM image…");
     const updatePackage = await createPieepromUpdatePackage();
-    const { files, bootcode } = await loadRecovery5Files(updatePackage);
+    const { files } = await loadRecovery5Files(updatePackage, recovery5Bootcode);
 
-    setProgress(58, "Connecting to CM5 boot ROM…");
-    logger.log("Starting the official Raspberry Pi recovery5 USB workflow…", "info");
-    logger.log(`Selected CM5: VID ${eepromDevice.vendorId.toString(16).padStart(4, "0")}, PID ${eepromDevice.productId.toString(16).padStart(4, "0")}.`);
-    const firstStage = await openBootDevice(eepromDevice, logger);
-    setProgress(68, "Sending recovery bootloader…");
-    await sendSecondStage(firstStage, bootcode, logger);
+    logger.log("Starting recovery5 second-stage file transfer…", "info");
+    logger.log("Expected recovery5 payloads: config.txt, pieeprom.bin, and pieeprom.sig.");
+    setProgress(88, "Transferring EEPROM recovery files…");
+    await serveFiles(secondStage, files, logger, eepromAbortController.signal);
 
     try {
-      if (firstStage.device.open) await firstStage.device.close();
+      if (secondStage.device.open) await secondStage.device.close();
     } catch {}
 
-    setProgress(76, "Waiting for recovery device…");
-    logger.log("Recovery5 first stage sent. Waiting for the CM5 to re-enumerate…", "warn");
-    setStatus("working", "RECOVERY RECONNECT");
-    setDevice("Waiting for recovery5", "Reconnect the CM5 when its second-stage USB device appears.");
-    eepromRunning = false;
-    button.disabled = true;
-    showEepromReconnectPrompt();
-
-    window.__pibrickRecoveryReconnect = async () => {
-      const reconnectButton = $("stage-connect");
-      reconnectButton.disabled = true;
-      reconnectButton.textContent = "Waiting for device selection…";
-      // Hide the reconnect popup before opening the browser USB chooser and
-      // keep it hidden during the second-stage file transfer so logs remain visible.
-      $("stage-modal").hidden = true;
-      logger.log("Reconnect prompt closed; waiting for USB device selection…", "info");
-      try {
-        const nextDevice = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x0a5c }] });
-        eepromDevice = nextDevice;
-        const secondStage = await openBootDevice(eepromDevice, logger);
-        $("stage-modal").hidden = true;
-        eepromRunning = true;
-        logger.log("Connected to the recovery5 second-stage device. Serving recovery5 files…", "success");
-        logger.log("Expected recovery5 payloads: config.txt, pieeprom.bin, and pieeprom.sig.");
-        setProgress(84, "Transferring EEPROM recovery files…");
-        await serveFiles(secondStage, files, logger, eepromAbortController.signal);
-
-        try {
-          if (secondStage.device.open) await secondStage.device.close();
-        } catch {}
-
-        setProgress(100, "Recovery files transferred");
-        setStatus("success", "RECOVERY FINISHED");
-        setDevice("Recovery file transfer finished", "Check the log and wait for the CM5 to complete its EEPROM update and reboot.");
-        logger.log("The recovery5 file-server session ended. This confirms the transfer session ended, not that the EEPROM flash was verified by hardware.", "warn");
-        const success = $("success-modal");
-        success.querySelector(".modal-eyebrow").textContent = "EEPROM UPDATE PROCESS FINISHED";
-        success.querySelector("h2").textContent = "Safe to restart your CM5";
-        success.querySelector("p").textContent = "The recovery5 transfer has finished. It is now safe to power-cycle or boot your CM5.";
-        success.querySelector("ol").innerHTML = "<li>You can now safely turn the CM5 off and power it on normally.</li><li>After booting, verify the active settings with <code>vcgencmd bootloader_config</code>.</li>";
-        success.querySelector(".modal-note").textContent = "The recovery transfer completed. The browser cannot read back the EEPROM to independently verify its contents.";
-        success.hidden = false;
-        $("success-close").focus();
-        workflowActive = false;
-        updateActionButtons();
-      } catch (error) {
-        logger.log(`Recovery5 second stage failed: ${error.message || String(error)}`, "error");
-        if (error.name === "NotFoundError") {
-          logger.log("No USB device was selected. Wait for the recovery device and try again.", "warn");
-          showEepromReconnectPrompt();
-        } else {
-          workflowActive = false;
-          updateActionButtons();
-          setStatus("error", "RECOVERY ERROR");
-          setDevice("Recovery5 stopped", error.message || String(error));
-        }
-      } finally {
-        reconnectButton.disabled = false;
-        reconnectButton.textContent = "Connect recovery device";
-        eepromRunning = false;
-        updateActionButtons();
-        button.disabled = false;
-      }
-    };
-  } catch (error) {
-    logger.log(`EEPROM recovery failed: ${error.message || String(error)}`, "error");
-    $("boot-order-error").textContent = error.message || String(error);
-    $("boot-order-error").hidden = false;
-    eepromRunning = false;
+    setProgress(100, "Recovery files transferred");
+    setStatus("success", "RECOVERY FINISHED");
+    setDevice("Recovery file transfer finished", "Wait for the CM5 to complete its EEPROM update and reboot.");
+    logger.log("The recovery5 file-server session ended. This confirms the transfer session ended, not that the EEPROM flash was verified by hardware.", "warn");
+    const success = $("success-modal");
+    success.querySelector(".modal-eyebrow").textContent = "EEPROM UPDATE PROCESS FINISHED";
+    success.querySelector("h2").textContent = "Safe to restart your CM5";
+    success.querySelector("p").textContent = "The recovery5 transfer has finished. It is now safe to power-cycle or boot your CM5.";
+    success.querySelector("ol").innerHTML = "<li>You can now safely turn the CM5 off and power it on normally.</li><li>After booting, verify the active settings with <code>vcgencmd bootloader_config</code>.</li>";
+    success.querySelector(".modal-note").textContent = "The recovery transfer completed. The browser cannot read back the EEPROM to independently verify its contents.";
+    success.hidden = false;
+    $("success-close").focus();
+    eepromFirstStageReady = false;
+    recovery5Bootcode = null;
     workflowActive = false;
     updateActionButtons();
-    hideProgress();
+  } catch (error) {
+    if (error.name === "NotFoundError") {
+      logger.log("Recovery device selection was cancelled. The boot-order editor is ready; click Save to try again.", "warn");
+      $("boot-order-modal").hidden = false;
+      setProgress(70, "Waiting for recovery device selection…");
+    } else {
+      logger.log(`Recovery5 second stage failed: ${error.message || String(error)}`, "error");
+      setStatus("error", "RECOVERY ERROR");
+      setDevice("Recovery5 stopped", error.message || String(error));
+      $("boot-order-modal").hidden = false;
+      $("boot-order-error").textContent = error.message || String(error);
+      $("boot-order-error").hidden = false;
+    }
+  } finally {
+    eepromRunning = false;
+    workflowActive = eepromFirstStageReady; // Keep main actions locked while the boot-order editor remains active.
+    updateActionButtons();
     button.disabled = false;
-    button.textContent = originalLabel;
+    button.textContent = "Save & Update EEPROM";
+  }
+}
+
+async function startEepromFirstStage() {
+  if (running || eepromRunning || workflowActive) return;
+  const button = $("eeprom-prepare-connect");
+  button.disabled = true;
+  workflowActive = true;
+  eepromRunning = true;
+  updateActionButtons();
+  $("eeprom-prepare-modal").hidden = true;
+  setProgress(5, "Select CM5 boot device…");
+  setStatus("working", "EEPROM FIRST STAGE");
+
+  try {
+    if (!("usb" in navigator)) throw new Error("WebUSB is unavailable. Use Chrome or Edge over HTTPS.");
+    logger.log("Edit Boot Order Now clicked. Requesting CM5 USB boot device…");
+    activeDevice = await requestBootDevice();
+    eepromDevice = activeDevice;
+    logger.log(`USB device selected: VID ${activeDevice.vendorId.toString(16).padStart(4, "0")}, PID ${activeDevice.productId.toString(16).padStart(4, "0")}, product="${activeDevice.productName || "unknown"}"`, "success");
+    await logBootOrderDiagnostics();
+
+    const recoveryUrl = "https://raw.githubusercontent.com/raspberrypi/rpi-eeprom/master/firmware-2712/default/recovery.bin";
+    setProgress(25, "Downloading recovery first-stage bootloader…");
+    recovery5Bootcode = await fetchRecoveryAsset(recoveryUrl, "Raspberry Pi recovery.bin", 16 * 1024);
+    logger.log(`Prepared first-stage bootloader (${recovery5Bootcode.byteLength.toLocaleString()} bytes).`, "success");
+
+    setProgress(48, "Connecting to CM5 boot ROM…");
+    const firstStage = await openBootDevice(activeDevice, logger);
+    setProgress(58, "Sending first-stage bootloader…");
+    await sendSecondStage(firstStage, recovery5Bootcode, logger);
+    try { if (firstStage.device.open) await firstStage.device.close(); } catch {}
+
+    setProgress(68, "First stage sent; preparing boot-order editor…");
+    logger.log("Recovery5 first-stage bootloader transferred. The CM5 is re-enumerating for its second stage.", "success");
+    setDevice("CM5 recovery first stage ready", "Edit the boot order, then save to connect to the recovery device.");
+    setStatus("working", "EDIT BOOT ORDER");
+    initializeBootOrderEditor();
+    eepromFirstStageReady = true;
+    $("boot-order-modal").hidden = false;
+    logger.log("First-stage transfer finished. Boot-order editor opened; Save will request the recovery5 second-stage USB device.", "success");
+  } catch (error) {
+    logger.log(`EEPROM first-stage preparation failed: ${error.message || String(error)}`, "error");
+    setStatus("error", "FIRST STAGE ERROR");
+    setDevice("Unable to prepare EEPROM recovery", error.message || String(error));
+    recovery5Bootcode = null;
+    eepromFirstStageReady = false;
+    workflowActive = false;
+    updateActionButtons();
+    $("eeprom-prepare-modal").hidden = false;
+    hideProgress();
+  } finally {
+    eepromRunning = false;
+    updateActionButtons();
+    button.disabled = false;
   }
 }
 
@@ -860,34 +857,8 @@ document.querySelectorAll("[data-eeprom-guide]").forEach(tab => {
   });
 });
 
-// The USB chooser appears only after the user clicks Open editor preview.
-$("eeprom-prepare-connect").addEventListener("click", async () => {
-  const button = $("eeprom-prepare-connect");
-  button.disabled = true;
-  workflowActive = true;
-  updateActionButtons();
-  try {
-    if (!("usb" in navigator)) throw new Error("WebUSB is unavailable. Use Chrome or Edge over HTTPS.");
-    logger.log("Open editor preview clicked. Requesting CM5 USB device...");
-    activeDevice = await requestBootDevice();
-    logger.log(`USB device selected: VID ${activeDevice.vendorId.toString(16).padStart(4, "0")}, PID ${activeDevice.productId.toString(16).padStart(4, "0")}, product="${activeDevice.productName || "unknown"}"`, "success");
-    await logBootOrderDiagnostics();
-    initializeBootOrderEditor();
-    $("eeprom-prepare-modal").hidden = true;
-    $("boot-order-modal").hidden = false;
-    eepromDevice = activeDevice;
-    workflowActive = false;
-    updateActionButtons();
-    logger.log("Editor preview opened. Save will prepare the EEPROM image and start the recovery5 USB workflow.", "info");
-  } catch (error) {
-    workflowActive = false;
-    updateActionButtons();
-    if (error.name === "NotFoundError") logger.log("USB selection cancelled. No device was selected.", "warn");
-    else logger.log(`Could not select CM5 USB device: ${error.message || String(error)}`, "error");
-  } finally {
-    button.disabled = false;
-  }
-});
+// The first-stage recovery bootloader is transferred before the editor opens.
+$("eeprom-prepare-connect").addEventListener("click", startEepromFirstStage);
 
 $("boot-order-visual-tab").addEventListener("click", () => {
   try {
@@ -937,12 +908,21 @@ $("boot-order-config").addEventListener("input", () => {
 });
 
 $("boot-order-save").disabled = false;
-$("boot-order-save").textContent = "Generate & Flash EEPROM";
+$("boot-order-save").textContent = "Save & Update EEPROM";
 $("boot-order-save").addEventListener("click", () => {
   runRecovery5Update();
 });
 $("boot-order-cancel").addEventListener("click", () => {
   $("boot-order-modal").hidden = true;
+  eepromFirstStageReady = false;
+  recovery5Bootcode = null;
+  workflowActive = false;
+  eepromDevice = null;
+  hideProgress();
+  setStatus("idle", "READY");
+  setDevice("No device connected", "Choose a workflow to get started.");
+  updateActionButtons();
+  logger.log("Boot-order editing cancelled. No EEPROM image was prepared or transferred.", "warn");
 });
 
 $("start").textContent = "Init Mass Storage";
