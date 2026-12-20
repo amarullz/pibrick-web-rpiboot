@@ -14,6 +14,7 @@ let eepromRunning = false;
 let eepromAbortController = null;
 let workflowActive = false;
 let recovery5Bootcode = null;
+let recovery5Release = null;
 let eepromFirstStageReady = false;
 
 function updateActionButtons() {
@@ -379,8 +380,44 @@ function initializeBootOrderEditor() {
 
 // Raspberry Pi EEPROM image format constants, ported from the official
 // rpi-eeprom-config BootloaderImage implementation.
-const EEPROM_BASE_IMAGE_URL =
-  "https://raw.githubusercontent.com/raspberrypi/rpi-eeprom/master/firmware-2712/default/pieeprom-2026-05-26.bin";
+const EEPROM_FIRMWARE_BASE =
+  "https://raw.githubusercontent.com/raspberrypi/rpi-eeprom/master/firmware-2712";
+const EEPROM_VERSIONS_URL = `${EEPROM_FIRMWARE_BASE}/versions.txt`;
+
+async function resolveLatestEepromRelease() {
+  logger.log("Checking the official Raspberry Pi CM5 EEPROM latest channel…");
+  const response = await fetch(EEPROM_VERSIONS_URL, { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(`Could not check Raspberry Pi EEPROM versions: HTTP ${response.status}.`);
+  }
+
+  const versionsText = await response.text();
+  const release = versionsText
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line && !line.startsWith("#"))
+    .map(line => line.split(/\s+/))
+    .find(fields => /^\d{4}-\d{2}-\d{2}$/.test(fields[0] || "") && fields[3] === "latest");
+
+  if (!release) {
+    throw new Error("No CM5 EEPROM release was found in the official latest channel.");
+  }
+
+  const version = release[0];
+  logger.log(`Latest CM5 EEPROM firmware found: ${version}.`, "success");
+  return {
+    version,
+    imageUrl: `${EEPROM_FIRMWARE_BASE}/latest/pieeprom-${version}.bin`,
+    recoveryBinUrl: `${EEPROM_FIRMWARE_BASE}/latest/recovery.bin`,
+    recoveryDatUrl: `${EEPROM_FIRMWARE_BASE}/latest/recovery.dat`
+  };
+}
+
+function showEepromFirmwareVersion(release) {
+  const display = $("eeprom-firmware-version");
+  if (!display) return;
+  display.textContent = release ? `${release.version} · Latest channel` : "Firmware version not selected";
+}
 const EEPROM_MAGIC = 0x55aaf00f;
 const EEPROM_PAD_MAGIC = 0x55aafeef;
 const EEPROM_FILE_MAGIC = 0x55aaf11f;
@@ -586,17 +623,18 @@ function downloadBinaryFile(bytes, filename, mimeType = "application/octet-strea
   window.setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
-async function createPieepromUpdatePackage() {
+async function createPieepromUpdatePackage(release) {
   setProgress(78, "Preparing EEPROM configuration…");
   const config = getConfigForEepromImage();
   const configBytes = new TextEncoder().encode(config);
 
   logger.log("Preparing EEPROM update image from the official Raspberry Pi CM5 bootloader image…");
   logger.log(`Configuration size: ${configBytes.byteLength} bytes.`);
-  logger.log(`Base image: ${EEPROM_BASE_IMAGE_URL}`);
+  logger.log(`Firmware release: ${release.version} (latest channel).`);
+  logger.log(`Base image: ${release.imageUrl}`);
 
-  setProgress(80, "Downloading official EEPROM image…");
-  const response = await fetch(EEPROM_BASE_IMAGE_URL, { cache: "no-store" });
+  setProgress(80, `Downloading EEPROM firmware ${release.version}…`);
+  const response = await fetch(release.imageUrl, { cache: "no-store" });
   if (!response.ok) {
     throw new Error(`Could not download base EEPROM image: HTTP ${response.status}.`);
   }
@@ -629,7 +667,7 @@ async function createPieepromUpdatePackage() {
   logger.log("EEPROM structure, bootconf.txt round-trip, and digest checks passed.", "success");
   logger.log("Using the standard unsigned recovery5 update path. Secure-boot signing is not included.", "info");
 
-  return { image: generated, signature: signatureBytes, hash };
+  return { image: generated, signature: signatureBytes, hash, firmwareVersion: release.version };
 }
 
 async function fetchRecoveryAsset(url, label, minimumSize = 1) {
@@ -651,7 +689,7 @@ async function fetchRecoveryAsset(url, label, minimumSize = 1) {
   return bytes;
 }
 
-async function loadRecovery5Files(updatePackage, bootcode) {
+async function loadRecovery5Files(updatePackage, bootcode, release) {
   setProgress(87, "Preparing recovery5 payloads…");
   const usbbootBase = "https://raw.githubusercontent.com/raspberrypi/usbboot/master/recovery5/";
   const files = new Map();
@@ -661,6 +699,76 @@ async function loadRecovery5Files(updatePackage, bootcode) {
   }
 
   files.set("bootcode5.bin", bootcode);
+
+  // Newer BCM2712 recovery.bin builds request their DDR initialization
+  // components from the host during the second-stage file-server session.
+  // These files live in usbboot's firmware/bootfiles.bin under 2712/.
+  setProgress(88, "Loading CM5 recovery support files…");
+  const bootfilesUrl = "https://raw.githubusercontent.com/raspberrypi/usbboot/master/firmware/bootfiles.bin";
+  logger.log("Downloading official BCM2712 recovery support files (bootfiles.bin)…");
+  const bootfilesResponse = await fetch(bootfilesUrl, { cache: "no-store" });
+  if (!bootfilesResponse.ok) {
+    throw new Error(`Could not download recovery support bootfiles.bin: HTTP ${bootfilesResponse.status}.`);
+  }
+  const bootfilesArchive = await bootfilesResponse.arrayBuffer();
+  if (bootfilesArchive.byteLength < 512) {
+    throw new Error("The recovery support bootfiles.bin download is empty or invalid.");
+  }
+  const bootfiles = parseTar(bootfilesArchive);
+  const recoverySupportNames = ["mcb.bin", "bootmain"];
+  for (const name of recoverySupportNames) {
+    if (!bootfiles.has(`2712/${name}`)) {
+      throw new Error(`The official BCM2712 bootfiles archive is missing 2712/${name}.`);
+    }
+  }
+  const memsysFiles = [...bootfiles.keys()].filter(name => /^2712\/memsys\d+\.bin$/.test(name));
+  if (!memsysFiles.length) {
+    throw new Error("The official BCM2712 bootfiles archive contains no memsys*.bin files.");
+  }
+  let supportBytes = 0;
+  for (const [name, data] of bootfiles) {
+    if (!name.startsWith("2712/")) continue;
+    files.set(name, data);
+    supportBytes += data.byteLength;
+  }
+  logger.log(
+    `Loaded ${memsysFiles.length} memory initialization files plus mcb.bin and bootmain ` +
+    `(${supportBytes.toLocaleString()} bytes total).`,
+    "success"
+  );
+
+  const recoveryDat = await fetchRecoveryAsset(
+    release.recoveryDatUrl,
+    `CM5 recovery.dat (${release.version})`,
+    1024
+  );
+
+  // Recent CM5 recovery images use recovery.dat as a tar archive of
+  // BCM2712 recovery support files. The recovery loader requests these
+  // files individually (including recoverymain), so serving recovery.dat
+  // as one opaque file is not sufficient.
+  const recoveryFiles = parseTar(recoveryDat);
+  const recoveryMainEntry = [...recoveryFiles.entries()].find(
+    ([name]) => name.split("/").pop() === "recoverymain"
+  );
+  if (!recoveryMainEntry) {
+    throw new Error(
+      `CM5 recovery.dat (${release.version}) does not contain recoverymain; ` +
+      `found ${recoveryFiles.size} archive entries. Recovery was stopped before USB file serving.`
+    );
+  }
+
+  for (const [name, data] of recoveryFiles) {
+    files.set(name, data);
+  }
+  if (!files.has("recoverymain")) {
+    files.set("recoverymain", recoveryMainEntry[1]);
+  }
+  logger.log(
+    `Loaded ${recoveryFiles.size} files from matching recovery.dat, including recoverymain.`,
+    "success"
+  );
+
   const config = await fetchRecoveryAsset(
     usbbootBase + "config.txt",
     "official recovery5/config.txt",
@@ -671,7 +779,7 @@ async function loadRecovery5Files(updatePackage, bootcode) {
 
   files.set("pieeprom.bin", updatePackage.image);
   files.set("pieeprom.sig", updatePackage.signature);
-  logger.log(`Recovery5 payloads ready: ${[...files.keys()].join(", ")}.`, "success");
+  logger.log(`Recovery5 payloads ready for firmware ${release.version}: ${[...files.keys()].join(", ")}.`, "success");
   return { files, bootcode };
 }
 
@@ -717,11 +825,13 @@ async function runRecovery5Update() {
 
     const secondStage = await openBootDevice(eepromDevice, logger);
     setProgress(78, "Preparing EEPROM image…");
-    const updatePackage = await createPieepromUpdatePackage();
-    const { files } = await loadRecovery5Files(updatePackage, recovery5Bootcode);
+    const release = recovery5Release;
+    if (!release) throw new Error("The selected EEPROM firmware release is unavailable. Restart Edit Boot Order.");
+    const updatePackage = await createPieepromUpdatePackage(release);
+    const { files } = await loadRecovery5Files(updatePackage, recovery5Bootcode, release);
 
     logger.log("Starting recovery5 second-stage file transfer…", "info");
-    logger.log("Expected recovery5 payloads: config.txt, pieeprom.bin, and pieeprom.sig.");
+    logger.log("Expected recovery5 payloads: BCM2712 DDR support files (including recoverymain), config.txt, pieeprom.bin, and pieeprom.sig.");
     setProgress(88, "Transferring EEPROM recovery files…");
     await serveFiles(secondStage, files, logger, eepromAbortController.signal);
 
@@ -743,6 +853,7 @@ async function runRecovery5Update() {
     $("success-close").focus();
     eepromFirstStageReady = false;
     recovery5Bootcode = null;
+    recovery5Release = null;
     workflowActive = false;
     updateActionButtons();
   } catch (error) {
@@ -786,9 +897,15 @@ async function startEepromFirstStage() {
     logger.log(`USB device selected: VID ${activeDevice.vendorId.toString(16).padStart(4, "0")}, PID ${activeDevice.productId.toString(16).padStart(4, "0")}, product="${activeDevice.productName || "unknown"}"`, "success");
     await logBootOrderDiagnostics();
 
-    const recoveryUrl = "https://raw.githubusercontent.com/raspberrypi/rpi-eeprom/master/firmware-2712/default/recovery.bin";
-    setProgress(25, "Downloading recovery first-stage bootloader…");
-    recovery5Bootcode = await fetchRecoveryAsset(recoveryUrl, "Raspberry Pi recovery.bin", 16 * 1024);
+    setProgress(18, "Checking latest CM5 EEPROM firmware…");
+    recovery5Release = await resolveLatestEepromRelease();
+    showEepromFirmwareVersion(recovery5Release);
+    setProgress(25, `Downloading recovery bootloader ${recovery5Release.version}…`);
+    recovery5Bootcode = await fetchRecoveryAsset(
+      recovery5Release.recoveryBinUrl,
+      `Raspberry Pi recovery.bin (${recovery5Release.version})`,
+      16 * 1024
+    );
     logger.log(`Prepared first-stage bootloader (${recovery5Bootcode.byteLength.toLocaleString()} bytes).`, "success");
 
     setProgress(48, "Connecting to CM5 boot ROM…");
@@ -810,6 +927,8 @@ async function startEepromFirstStage() {
     setStatus("error", "FIRST STAGE ERROR");
     setDevice("Unable to prepare EEPROM recovery", error.message || String(error));
     recovery5Bootcode = null;
+    recovery5Release = null;
+    showEepromFirmwareVersion(null);
     eepromFirstStageReady = false;
     workflowActive = false;
     updateActionButtons();

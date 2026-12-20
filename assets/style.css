@@ -81,3 +81,9 @@
 .workflow-progress-head strong{color:var(--accent);font-variant-numeric:tabular-nums}
 .workflow-progress-track{height:7px;overflow:hidden;border-radius:99px;background:#273244}
 .workflow-progress-bar{height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,#65aef2,#8bc5ff);transition:width .35s ease}
+
+/* Firmware release shown in the EEPROM boot-order editor */
+.eeprom-firmware-version{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:15px 0 4px;padding:11px 12px;border:1px solid #29445d;border-radius:9px;background:#101e2c}
+.eeprom-firmware-version span{color:var(--muted);font-size:9px;font-weight:800;letter-spacing:.12em}
+.eeprom-firmware-version strong{color:var(--green);font:700 12px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;text-align:right}
+@media(max-width:560px){.eeprom-firmware-version{align-items:flex-start;flex-direction:column;gap:4px}.eeprom-firmware-version strong{text-align:left}}
