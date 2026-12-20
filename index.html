@@ -35,8 +35,11 @@
         <span id="status" class="status" data-state="idle">IDLE</span>
       </div>
       <div class="actions">
-        <button type="button" id="start" class="primary">Init Mass Storage</button>
-        <button type="button" id="edit-boot-order" class="secondary">Edit Boot Order</button>
+        <button type="button" id="start" class="primary">🗃️ Init Mass Storage</button>
+      </div>
+      <div class="actions">
+        <button type="button" id="boot-installer" class="secondary">💿 piBrick Live Installer (⚠️TEST⚠️)</button>
+        <button type="button" id="edit-boot-order" class="secondary">📌 Boot Order Priority</button>
       </div>
       <div id="workflow-progress" class="workflow-progress" hidden>
         <div class="workflow-progress-head"><span id="workflow-progress-label">Preparing…</span><strong id="workflow-progress-value">0%</strong></div>
@@ -73,6 +76,24 @@
         <p class="guide-tip">Use a USB data cable and keep the CM5 connected and powered throughout the process.</p>
         <button type="button" id="boot-connect" class="primary modal-primary">Start mass storage</button>
         <button type="button" id="boot-cancel" class="secondary modal-secondary">Cancel</button>
+        <p class="modal-note">The browser will ask you to select the Raspberry Pi USB boot device.</p>
+      </section>
+    </div>
+
+    <div id="installer-modal" class="modal-backdrop" hidden>
+      <section class="stage-modal" role="dialog" aria-modal="true" aria-labelledby="installer-title">
+        <div class="modal-icon" aria-hidden="true">⌁</div>
+        <div class="modal-eyebrow">PIBRICK BUILDROOT INSTALLER</div>
+        <h2 id="installer-title">Boot piBrick Installer</h2>
+        <p>This boots the Buildroot installer directly from RAM. It is intended for piBrick hardware only.</p>
+        <ol class="stage-steps">
+          <li>Connect piBrick to your computer with a USB data cable.</li>
+          <li>Enter USB boot mode using the piBrick nRPIBOOT button sequence.</li>
+          <li>Keep piBrick powered and connected while the installer starts.</li>
+        </ol>
+        <p class="guide-tip">This installer payload uses the piBrick display overlay and is not intended for a standard CM5 IO Board.</p>
+        <button type="button" id="installer-connect" class="primary modal-primary">Boot Installer</button>
+        <button type="button" id="installer-cancel" class="secondary modal-secondary">Cancel</button>
         <p class="modal-note">The browser will ask you to select the Raspberry Pi USB boot device.</p>
       </section>
     </div>

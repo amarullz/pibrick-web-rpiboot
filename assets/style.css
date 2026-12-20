@@ -43,7 +43,7 @@
 
 
 /* EEPROM boot-order editor (independent of the mass-storage workflow) */
-#edit-boot-order{flex:1}
+#boot-installer, #edit-boot-order{flex:1}
 .modal-secondary{width:100%;margin-top:8px}
 .boot-order-modal{width:min(520px,100%);max-height:min(90vh,820px);overflow:auto}
 .editor-tabs{display:flex;gap:7px;margin:20px 0 14px;padding:4px;border-radius:10px;background:#0d131d}

@@ -20,6 +20,7 @@ let eepromFirstStageReady = false;
 function updateActionButtons() {
   const busy = running || eepromRunning || workflowActive;
   $("start").disabled = busy;
+  $("boot-installer").disabled = busy;
   $("edit-boot-order").disabled = busy;
 }
 
@@ -183,7 +184,173 @@ async function connectFirstStage() {
     updateActionButtons();
     hideProgress();
     setRunning(false);
-    $("start").textContent = "Init Mass Storage";
+  }
+}
+
+async function connectInstallerFirstStage() {
+  if (running || eepromRunning || workflowActive) return;
+  workflowActive = true;
+  updateActionButtons();
+  setProgress(5, "Requesting piBrick USB boot device…");
+  setRunning(true);
+  abortController = new AbortController();
+  setStatus("working", "WORKING");
+  $("installer-modal").hidden = true;
+
+  try {
+    if (!("usb" in navigator)) throw new Error("WebUSB is not supported. Use Chrome or Edge on HTTPS.");
+
+    logger.log("Requesting piBrick CM5 USB boot device...");
+    activeDevice = await requestBootDevice();
+    setProgress(10, "piBrick detected; preparing boot files…");
+    setDevice("piBrick boot device selected", `USB ${activeDevice.vendorId.toString(16)}:${activeDevice.productId.toString(16)}`);
+
+    // Reuse the upstream BCM2712 first-stage bootloader used by the other workflows.
+    setProgress(18, "Downloading Raspberry Pi boot files…");
+    const bootResponse = await fetch(
+      "https://raw.githubusercontent.com/raspberrypi/usbboot/master/firmware/bootfiles.bin",
+      { cache: "no-store" }
+    );
+    if (!bootResponse.ok) throw new Error(`Could not download bootfiles.bin: HTTP ${bootResponse.status}`);
+    const archive = await bootResponse.arrayBuffer();
+    if (archive.byteLength < 512) throw new Error("bootfiles.bin is empty or invalid.");
+
+    const files = parseTar(archive);
+    const bootcode = files.get("2712/bootcode5.bin");
+    if (!bootcode) throw new Error("bootcode5.bin was not found in the upstream bootfiles archive.");
+    logger.log(`Loaded upstream bootfiles archive (${files.size} entries).`, "success");
+
+    // Use the Raspberry Pi Imager Embedded RAM-disk boot flow. The small
+    // config.txt is served by RPIBOOT; boot.img is a FAT32 filesystem image
+    // containing the kernel, initramfs, DTBs, overlays and its own config.txt.
+    const ramdiskConfig = new TextEncoder().encode("boot_ramdisk=1\nuart_2ndstage=1\n");
+    logger.log("Preparing Raspberry Pi RAM-disk boot configuration:");
+    logger.log("  boot_ramdisk=1");
+    logger.log("  uart_2ndstage=1");
+    files.set("config.txt", ramdiskConfig);
+
+    setProgress(48, "Downloading compressed piBrick boot image…");
+    const imageUrl = "./assets/boot.img.gz";
+    logger.log(`Downloading ${imageUrl}...`);
+    const imageResponse = await fetch(imageUrl, { cache: "no-store" });
+    if (!imageResponse.ok) {
+      throw new Error(`Could not download ${imageUrl}: HTTP ${imageResponse.status}. Place boot.img.gz in the website assets folder.`);
+    }
+    if (!imageResponse.body) {
+      throw new Error("The browser did not provide a response stream for boot.img.gz.");
+    }
+    if (typeof DecompressionStream === "undefined") {
+      throw new Error("This browser does not support gzip decompression streams. Use a recent version of Chrome or Edge.");
+    }
+
+    const compressedSize = Number(imageResponse.headers.get("content-length")) || 0;
+    logger.log(
+      compressedSize
+        ? `Downloaded boot.img.gz (${compressedSize.toLocaleString()} compressed bytes). Decompressing...`
+        : "Downloaded boot.img.gz. Decompressing..."
+    );
+
+    let bootImageBuffer;
+    try {
+      bootImageBuffer = await new Response(
+        imageResponse.body.pipeThrough(new DecompressionStream("gzip"))
+      ).arrayBuffer();
+    } catch (error) {
+      throw new Error(`Could not decompress boot.img.gz: ${error.message || String(error)}. Check that the asset is a valid gzip file.`);
+    }
+
+    const bootImage = new Uint8Array(bootImageBuffer);
+    if (bootImage.byteLength < 512 || bootImage.byteLength % 512 !== 0) {
+      throw new Error(`Decompressed boot.img has an invalid size (${bootImage.byteLength.toLocaleString()} bytes); expected a disk image with a size divisible by 512.`);
+    }
+    if (bootImage[510] !== 0x55 || bootImage[511] !== 0xaa) {
+      throw new Error("Decompressed boot.img does not have a valid FAT/disk boot-sector signature (0x55AA). Check that assets/boot.img.gz contains the intended Raspberry Pi boot image.");
+    }
+    const bytesPerSector = bootImage[11] | (bootImage[12] << 8);
+    if (bytesPerSector !== 512) {
+      throw new Error(`Decompressed boot.img has an unexpected sector size (${bytesPerSector}); expected 512 bytes.`);
+    }
+    files.set("boot.img", bootImage);
+    logger.log(
+      `Decompressed boot.img (${bootImage.byteLength.toLocaleString()} bytes; ${Math.round(bootImage.byteLength / 1024 / 1024)} MiB).`,
+      "success"
+    );
+    logger.log(`RAM-disk preflight: config.txt (${ramdiskConfig.byteLength} bytes) and boot.img (${bootImage.byteLength.toLocaleString()} bytes) are ready.`, "success");
+
+    if (activeDevice.productId !== CM5_BOOT_FILTER.productId) {
+      throw new Error("The selected device is not the expected BCM2712 / CM5 boot ROM.");
+    }
+
+    setProgress(78, "Opening piBrick USB connection…");
+    let ctx = await openBootDevice(activeDevice, logger);
+    setProgress(84, "Sending bootloader to piBrick…");
+    await sendSecondStage(ctx, bootcode, logger);
+
+    logger.log("First-stage bootloader sent. Waiting for piBrick to re-enumerate…", "warn");
+    setStatus("working", "RECONNECT");
+    setDevice("Waiting for piBrick second stage", "Select the newly appeared Raspberry Pi USB device to continue.");
+    setRunning(false);
+    $("stage-modal").hidden = false;
+    $("stage-connect").focus();
+
+    window.__pibrickInstallerReconnect = async () => {
+      $("stage-connect").disabled = true;
+      $("stage-connect").textContent = "Waiting for device selection…";
+
+      try {
+        const next = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x0a5c }] });
+        activeDevice = next;
+        ctx = await openBootDevice(activeDevice, logger);
+        $("stage-modal").hidden = true;
+        setRunning(true);
+
+        setProgress(96, "Transferring RAM-disk boot image…");
+        await serveFiles(ctx, files, logger, abortController.signal);
+
+        setProgress(100, "RAM-disk boot image sent");
+        setStatus("success", "INSTALLER SENT");
+        setDevice("piBrick RAM-disk boot started", "The CM5 should load boot.img from RAM and continue its boot sequence.");
+        logger.log("RPIBOOT file-server session ended. The CM5 should now continue booting from the RAM-disk image.", "success");
+
+        const success = $("success-modal");
+        success.querySelector(".modal-eyebrow").textContent = "PIBRICK INSTALLER BOOT FINISHED";
+        success.querySelector("h2").textContent = "RAM-disk image sent";
+        success.querySelector("p").textContent = "boot.img has been transferred. The CM5 should now load its kernel and initramfs from the RAM-disk image.";
+        success.querySelector("ol").innerHTML = "<li>Wait for the piBrick display to show the installer interface.</li><li>Keep the device powered while the installer is running.</li>";
+        success.querySelector(".modal-note").textContent = "This only transfers boot files; it does not install or write an OS automatically.";
+        success.hidden = false;
+        $("success-close").focus();
+        workflowActive = false;
+        updateActionButtons();
+        window.__pibrickInstallerReconnect = null;
+      } catch (error) {
+        logger.log(error.message || String(error), "error");
+        if (error.name === "NotFoundError") {
+          setStatus("working", "RECONNECT");
+          setDevice("Second-stage device not selected", "Wait for piBrick to re-enumerate, then try again.");
+          $("stage-modal").hidden = false;
+        } else {
+          workflowActive = false;
+          updateActionButtons();
+          setStatus("error", "ERROR");
+          setDevice("Installer boot stopped", error.message || String(error));
+        }
+      } finally {
+        $("stage-connect").disabled = false;
+        $("stage-connect").textContent = "Connect second-stage device";
+        setRunning(false);
+        $("boot-installer").disabled = false;
+      }
+    };
+  } catch (error) {
+    logger.log(error.message || String(error), "error");
+    setStatus("error", "ERROR");
+    setDevice("Unable to boot piBrick installer", error.message || String(error));
+    workflowActive = false;
+    updateActionButtons();
+    hideProgress();
+    setRunning(false);
+    $("boot-installer").disabled = false;
   }
 }
 
@@ -195,6 +362,18 @@ window.addEventListener("unhandledrejection", event => {
   const reason = event.reason;
   logger.log(`Unhandled promise rejection: ${reason?.message || String(reason)}`, "error");
 });
+
+$("boot-installer").addEventListener("click", () => {
+  if (running || eepromRunning || workflowActive) return;
+  logger.log("Boot piBrick Installer selected. Opening piBrick-only preparation guide.");
+  $("installer-modal").hidden = false;
+});
+
+$("installer-cancel").addEventListener("click", () => {
+  $("installer-modal").hidden = true;
+});
+
+$("installer-connect").addEventListener("click", connectInstallerFirstStage);
 
 $("start").addEventListener("click", () => {
   if (running || eepromRunning || workflowActive) return;
@@ -215,12 +394,14 @@ $("boot-connect").addEventListener("click", async () => {
 $("stage-connect").addEventListener("click", async () => {
   logger.log("USB second-stage reconnect button clicked.");
   if (window.__pibrickRecoveryReconnect) await window.__pibrickRecoveryReconnect();
+  else if (window.__pibrickInstallerReconnect) await window.__pibrickInstallerReconnect();
   else if (window.__pibrickReconnect) await window.__pibrickReconnect();
 });
 
 $("success-close").addEventListener("click", () => {
   $("success-modal").hidden = true;
   window.__pibrickRecoveryReconnect = null;
+  window.__pibrickInstallerReconnect = null;
 });
 
 document.querySelectorAll(".guide-tab").forEach(tab => {
@@ -1044,5 +1225,4 @@ $("boot-order-cancel").addEventListener("click", () => {
   logger.log("Boot-order editing cancelled. No EEPROM image was prepared or transferred.", "warn");
 });
 
-$("start").textContent = "Init Mass Storage";
 updateActionButtons();
