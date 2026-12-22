@@ -21,8 +21,8 @@
 
     <section class="intro">
       <div class="eyebrow">COMPUTE MODULE 5</div>
-      <h1>Boot CM5 into<br><span>USB mode.</span></h1>
-      <p>Run Raspberry Pi USB boot and EEPROM recovery workflows directly from your browser. No rpiboot installation required.</p>
+      <h1>Bootloader Tools<br><span>USB boot & recovery.</span></h1>
+      <p>Boot your CM5 into USB mode to install piBrick OS, access mass storage, or manage EEPROM boot order — all directly from your browser.</p>
     </section>
 
     <section class="panel">
@@ -35,10 +35,10 @@
         <span id="status" class="status" data-state="idle">IDLE</span>
       </div>
       <div class="actions">
-        <button type="button" id="start" class="primary">🗃️ Init Mass Storage</button>
+        <button type="button" id="boot-installer" class="installer">💿 piBrick Live Installer</button>
       </div>
       <div class="actions">
-        <button type="button" id="boot-installer" class="installer">💿 piBrick Live Installer</button>
+        <button type="button" id="start" class="secondary">💾 Init Mass Storage</button>
         <button type="button" id="edit-boot-order" class="secondary">📌 Boot Order Priority</button>
       </div>
       <div id="workflow-progress" class="workflow-progress" hidden>

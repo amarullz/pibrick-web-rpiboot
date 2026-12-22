@@ -253,7 +253,7 @@ async function connectFirstStage() {
     updateActionButtons();
     hideProgress();
     setRunning(false);
-    $("start").textContent = "Init Mass Storage";
+    $("start").textContent = "💾 Init Mass Storage";
   }
 }
 
@@ -1332,5 +1332,5 @@ $("boot-order-cancel").addEventListener("click", () => {
   logger.log("Boot-order editing cancelled. No EEPROM image was prepared or transferred.", "warn");
 });
 
-$("start").textContent = "Init Mass Storage";
+$("start").textContent = "💾 Init Mass Storage";
 updateActionButtons();
