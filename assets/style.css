@@ -7,7 +7,7 @@
 .actions{display:flex;gap:10px;margin-top:20px}button{font:inherit;cursor:pointer;border:0;border-radius:8px;padding:11px 16px;font-size:13px;font-weight:700}
 .primary{background:var(--accent);color:#07111d;flex:1}.primary:hover{background:#add7ff}
 
-.installer{font-size:18px;font-weight:600;background:#055534;color:var(--text);border:1px solid #038650}
+.installer{font-size:22px;font-weight:600;background:#055534;color:var(--text);border:1px solid #038650}
 .installer:hover{background:#034b33;border-color:#04995b}
 
 .secondary{flex:1;background:#222b39;color:var(--text);border:1px solid #354154}
