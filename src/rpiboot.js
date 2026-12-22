@@ -42,7 +42,7 @@ async function waitForUsbOperation(label, operation, logger, timeoutMs = 15000) 
   }
 }
 
-async function diagnosticBulkWrite(ctx, bytes, logger, label) {
+async function diagnosticBulkWrite(ctx, bytes, logger, label, onProgress) {
   const { device, outEndpoint } = ctx;
   logger.log(`${label}: setting RPIBOOT transfer length to ${bytes.byteLength.toLocaleString()} bytes.`);
   const ready = await waitForUsbOperation(
@@ -69,15 +69,16 @@ async function diagnosticBulkWrite(ctx, bytes, logger, label) {
       throw new Error(`${chunkLabel} failed: status=${result.status}, bytesWritten=${result.bytesWritten}`);
     }
     offset += result.bytesWritten;
+    onProgress?.(offset, bytes.byteLength);
     logger.log(`${label}: ${offset.toLocaleString()}/${bytes.byteLength.toLocaleString()} bytes transferred.`);
   }
   return offset;
 }
 
-export async function sendSecondStage(ctx, bootcode, logger) {
+export async function sendSecondStage(ctx, bootcode, logger, onProgress) {
   logger.log(`Preparing CM5 second stage (${bootcode.byteLength.toLocaleString()} bytes).`);
   await diagnosticBulkWrite(ctx, makeBootMessage(bootcode.byteLength), logger, "Boot message (24 bytes)");
-  await diagnosticBulkWrite(ctx, bootcode, logger, "Recovery binary");
+  await diagnosticBulkWrite(ctx, bootcode, logger, "Recovery binary", onProgress);
   logger.log("bootcode5.bin transferred; waiting for ROM response.", "success");
   try {
     const response = await bulkReadControl(ctx.device, 4);
@@ -90,29 +91,24 @@ export async function sendSecondStage(ctx, bootcode, logger) {
   }
 }
 
-export async function serveFiles(ctx, files, logger, signal) {
+export async function serveFiles(ctx, files, logger, signal, onFileProgress) {
   logger.log("Second-stage file server started.");
-  let lastSizeReply = null;
-
+  const totalAvailableBytes = [...files.values()].reduce(
+    (sum, file) => sum + (file?.byteLength || 0), 0
+  );
+  let aggregateSent = 0;
+  const transferredByFile = new Map();
   while (!signal.aborted) {
     let raw;
     try { raw = await bulkReadControl(ctx.device, 4 + MAX_PATH); }
     catch (e) { logger.log(`USB device disconnected or file-server read ended: ${e.message}`, "warn"); break; }
-
     if (raw.byteLength !== 4 + MAX_PATH) throw new Error(`Unexpected file-server message size: ${raw.byteLength}`);
     const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
     const command = view.getInt32(0, true);
     const filename = cString(raw.subarray(4));
     const names = ["GetFileSize", "ReadFile", "Done"];
     if (command < 0 || command > 2) throw new Error(`Unknown RPIBOOT file-server command ${command}`);
-
     logger.log(`${names[command]}: ${filename || "(empty)"}`);
-    if (lastSizeReply && command !== 1) {
-      logger.log(
-        `Protocol trace: previous size reply was for ${lastSizeReply.filename}; next request is ${names[command]} ${filename || "(empty)"}.`,
-        "info"
-      );
-    }
 
     if (!filename) {
       await bulkWrite(ctx, new Uint8Array());
@@ -127,45 +123,30 @@ export async function serveFiles(ctx, files, logger, signal) {
 
     const file = findFile(files, filename);
     if (!file) {
-      lastSizeReply = null;
       logger.log(`Requested file not found in bootfiles.bin: ${filename}`, "error");
       await bulkWrite(ctx, new Uint8Array());
       continue;
     }
-
     if (command === 0) {
-      const size = file.byteLength;
-      const value = size & 0xffff;
-      const index = (size >>> 16) & 0xffff;
-
-      logger.log(
-        `Size response for ${filename}: ${size} bytes (0x${size.toString(16)}; wValue=0x${value.toString(16).padStart(4, "0")}, wIndex=0x${index.toString(16).padStart(4, "0")}).`
-      );
-
       const ready = await ctx.device.controlTransferOut({
         requestType: "vendor", recipient: "device", request: 0,
-        value, index
+        value: file.byteLength & 0xffff, index: (file.byteLength >>> 16) & 0xffff
       });
-
-      logger.log(
-        `Size response USB result for ${filename}: status=${ready.status}, bytesWritten=${ready.bytesWritten ?? "n/a"}.`,
-        ready.status === "ok" ? "success" : "error"
-      );
       if (ready.status !== "ok") throw new Error(`Could not return size for ${filename}: ${ready.status}`);
-
-      lastSizeReply = { filename, size };
+      logger.log(`${filename}: ${file.byteLength.toLocaleString()} bytes`);
     } else if (command === 1) {
-      logger.log(
-        `Read request ${filename}; previous size reply: ${lastSizeReply ? `${lastSizeReply.filename} (${lastSizeReply.size} bytes)` : "none"}.`
-      );
-      if (lastSizeReply && lastSizeReply.filename.toLowerCase() !== filename.toLowerCase()) {
-        logger.log(`Protocol warning: ReadFile ${filename} does not match previous GetFileSize ${lastSizeReply.filename}.`, "warn");
-      }
-      await bulkWrite(ctx, file);
+      const reportProgress = onFileProgress
+        ? (sent, total) => {
+            const previous = transferredByFile.get(filename) || 0;
+            const delta = Math.max(0, sent - previous);
+            transferredByFile.set(filename, sent);
+            aggregateSent += delta;
+            onFileProgress(filename, sent, total, aggregateSent, totalAvailableBytes);
+          }
+        : undefined;
+      await bulkWrite(ctx, file, reportProgress);
       logger.log(`Sent ${filename} (${file.byteLength.toLocaleString()} bytes).`, "success");
-      lastSizeReply = null;
     }
   }
-
   logger.log("RPIBOOT file server stopped.");
 }

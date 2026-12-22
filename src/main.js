@@ -34,6 +34,61 @@ function setProgress(percent, label) {
   $("workflow-progress-bar").setAttribute("aria-valuenow", String(value));
 }
 
+
+async function fetchWithProgress(url, options = {}, onProgress) {
+  const response = await fetch(url, options);
+  if (!response.ok) return { response, bytes: new Uint8Array() };
+
+  if (!response.body) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    onProgress?.(bytes.byteLength, bytes.byteLength);
+    return { response, bytes };
+  }
+
+  const reader = response.body.getReader();
+  const total = Number(response.headers.get("content-length")) || 0;
+  const chunks = [];
+  let received = 0;
+  let lastReportedAt = 0;
+  let lastReportedPercent = -1;
+
+  const report = (force = false) => {
+    if (!onProgress) return;
+    const now = performance.now();
+    const percent = total > 0 ? Math.floor((received / total) * 200) : -1;
+    // Avoid forcing layout/style work for every small network chunk.
+    if (force || now - lastReportedAt >= 120 || percent !== lastReportedPercent) {
+      onProgress(received, total);
+      lastReportedAt = now;
+      lastReportedPercent = percent;
+    }
+  };
+
+  report(true);
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    received += value.byteLength;
+    report();
+  }
+  report(true);
+
+  // Assemble once after the response completes. The browser owns the network
+  // chunks, so this avoids repeatedly growing/copying a destination buffer.
+  const bytes = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { response, bytes };
+}
+function setPhaseProgress(start, end, received, total, label, unknownFallback = 0) {
+  const fraction = total > 0 ? Math.min(1, received / total) : unknownFallback;
+  setProgress(start + (end - start) * fraction, label);
+}
+
 function hideProgress() {
   $("workflow-progress").hidden = true;
   $("workflow-progress-bar").style.width = "0%";
@@ -56,12 +111,17 @@ function setRunning(value) {
 
 async function loadBootFiles() {
   const url = "https://raw.githubusercontent.com/raspberrypi/usbboot/master/firmware/bootfiles.bin";
-  setProgress(12, "Downloading Raspberry Pi boot files…");
   logger.log("Downloading official Raspberry Pi CM5 bootfiles.bin...");
-  const response = await fetch(url, { cache: "no-store" });
+  const { response, bytes: archiveBytes } = await fetchWithProgress(
+    url, { cache: "no-store" },
+    (received, total) => setPhaseProgress(5, 30, received, total, "Downloading Raspberry Pi boot files…")
+  );
   if (!response.ok) throw new Error(`Could not download bootfiles.bin: HTTP ${response.status}`);
 
-  const archive = await response.arrayBuffer();
+  const archive = archiveBytes.buffer.slice(
+    archiveBytes.byteOffset, archiveBytes.byteOffset + archiveBytes.byteLength
+  );
+  setProgress(30, "Preparing mass-storage boot files…");
   if (archive.byteLength < 512) {
     const preview = new TextDecoder().decode(archive).slice(0, 120).replace(/\s+/g, " ");
     throw new Error(`bootfiles.bin response is only ${archive.byteLength} bytes, not a valid archive. Response: ${preview}`);
@@ -71,16 +131,20 @@ async function loadBootFiles() {
   const files = parseTar(archive);
   logger.log(`Indexed ${files.size} files from bootfiles.bin.`);
 
-  setProgress(42, "Preparing mass-storage boot image…");
   const overlayBase = "https://raw.githubusercontent.com/raspberrypi/usbboot/master/mass-storage-gadget64/";
   for (const name of ["config.txt", "boot.img"]) {
     logger.log(`Downloading mass-storage-gadget64/${name}...`);
-    const fileResponse = await fetch(overlayBase + name, { cache: "no-store" });
+    const overlayRange = name === "config.txt" ? [30, 32] : [32, 45];
+    const { response: fileResponse, bytes: data } = await fetchWithProgress(
+      overlayBase + name, { cache: "no-store" },
+      (received, total) => setPhaseProgress(
+        overlayRange[0], overlayRange[1], received, total, `Downloading mass-storage ${name}…`
+      )
+    );
     if (!fileResponse.ok) {
       throw new Error(`Could not download mass-storage-gadget64/${name}: HTTP ${fileResponse.status}`);
     }
 
-    const data = new Uint8Array(await fileResponse.arrayBuffer());
     if (!data.byteLength) throw new Error(`mass-storage-gadget64/${name} is empty.`);
     files.set(name.toLowerCase(), data);
     logger.log(`Loaded ${name} (${data.byteLength.toLocaleString()} bytes).`, "success");
@@ -110,21 +174,22 @@ async function connectFirstStage() {
 
     logger.log("Requesting Raspberry Pi CM5 USB boot device...");
     activeDevice = await requestBootDevice();
-    setProgress(10, "CM5 detected; preparing boot files…");
+    setProgress(5, "CM5 detected; preparing boot files…");
     setDevice("CM5 boot device selected", `USB ${activeDevice.vendorId.toString(16)}:${activeDevice.productId.toString(16)}`);
 
     const { files, bootcode } = await loadBootFiles();
-    setProgress(68, "Opening CM5 USB connection…");
+    setProgress(45, "Opening CM5 USB connection…");
     let ctx = await openBootDevice(activeDevice, logger);
 
     if (activeDevice.productId !== CM5_BOOT_FILTER.productId) {
       throw new Error("The selected device is not the expected BCM2712 / CM5 boot ROM.");
     }
 
-    setProgress(82, "Sending bootloader to CM5…");
-    await sendSecondStage(ctx, bootcode, logger);
+    await sendSecondStage(ctx, bootcode, logger, (sent, total) => {
+      setPhaseProgress(45, 65, sent, total, "Sending CM5 first-stage bootloader…");
+    });
 
-    setProgress(90, "Waiting for CM5 to reconnect…");
+    setProgress(68, "Waiting for CM5 to reconnect…");
     logger.log("The CM5 should now disconnect and re-enumerate for the second stage.", "warn");
     setDevice("Waiting for CM5 re-enumeration", "If prompted, select the newly appeared Raspberry Pi USB device.");
     setStatus("working", "RECONNECT");
@@ -145,8 +210,12 @@ async function connectFirstStage() {
         $("stage-modal").hidden = true;
         setRunning(true);
 
-        setProgress(96, "Transferring mass-storage files…");
-        await serveFiles(ctx, files, logger, abortController.signal);
+        await serveFiles(ctx, files, logger, abortController.signal, (filename, sent, total, aggregateSent, aggregateTotal) => {
+          setPhaseProgress(
+            70, 99, aggregateSent, aggregateTotal,
+            `Transferring ${filename}…`
+          );
+        });
         setProgress(100, "Mass storage initialized");
         setStatus("success", "BOOT FILES SENT");
         setDevice("USB mass storage ready", "The CM5 eMMC should now appear as a drive on your computer.");
@@ -184,6 +253,7 @@ async function connectFirstStage() {
     updateActionButtons();
     hideProgress();
     setRunning(false);
+    $("start").textContent = "Init Mass Storage";
   }
 }
 
@@ -191,7 +261,7 @@ async function connectInstallerFirstStage() {
   if (running || eepromRunning || workflowActive) return;
   workflowActive = true;
   updateActionButtons();
-  setProgress(5, "Requesting piBrick USB boot device…");
+  setProgress(2, "Requesting piBrick USB boot device…");
   setRunning(true);
   abortController = new AbortController();
   setStatus("working", "WORKING");
@@ -202,23 +272,26 @@ async function connectInstallerFirstStage() {
 
     logger.log("Requesting piBrick CM5 USB boot device...");
     activeDevice = await requestBootDevice();
-    setProgress(10, "piBrick detected; preparing boot files…");
+    setProgress(5, "piBrick detected; preparing boot files…");
     setDevice("piBrick boot device selected", `USB ${activeDevice.vendorId.toString(16)}:${activeDevice.productId.toString(16)}`);
 
     // Reuse the upstream BCM2712 first-stage bootloader used by the other workflows.
-    setProgress(18, "Downloading Raspberry Pi boot files…");
-    const bootResponse = await fetch(
+    const { response: bootResponse, bytes: archiveBytes } = await fetchWithProgress(
       "https://raw.githubusercontent.com/raspberrypi/usbboot/master/firmware/bootfiles.bin",
-      { cache: "no-store" }
+      { cache: "no-store" },
+      (received, total) => setPhaseProgress(5, 20, received, total, "Downloading Raspberry Pi boot files…")
     );
     if (!bootResponse.ok) throw new Error(`Could not download bootfiles.bin: HTTP ${bootResponse.status}`);
-    const archive = await bootResponse.arrayBuffer();
+    const archive = archiveBytes.buffer.slice(
+      archiveBytes.byteOffset, archiveBytes.byteOffset + archiveBytes.byteLength
+    );
     if (archive.byteLength < 512) throw new Error("bootfiles.bin is empty or invalid.");
 
     const files = parseTar(archive);
     const bootcode = files.get("2712/bootcode5.bin");
     if (!bootcode) throw new Error("bootcode5.bin was not found in the upstream bootfiles archive.");
     logger.log(`Loaded upstream bootfiles archive (${files.size} entries).`, "success");
+    setProgress(20, "Preparing RAM-disk boot configuration…");
 
     // Use the Raspberry Pi Imager Embedded RAM-disk boot flow. The small
     // config.txt is served by RPIBOOT; boot.img is a FAT32 filesystem image
@@ -229,21 +302,23 @@ async function connectInstallerFirstStage() {
     logger.log("  uart_2ndstage=1");
     files.set("config.txt", ramdiskConfig);
 
-    setProgress(48, "Downloading compressed piBrick boot image…");
     const imageUrl = "./assets/boot.img.gz";
     logger.log(`Downloading ${imageUrl}...`);
-    const imageResponse = await fetch(imageUrl, { cache: "no-store" });
+    const { response: imageResponse, bytes: compressedBytes } = await fetchWithProgress(
+      imageUrl, { cache: "no-store" },
+      (received, total) => setPhaseProgress(20, 50, received, total, "Downloading boot.img.gz…")
+    );
     if (!imageResponse.ok) {
       throw new Error(`Could not download ${imageUrl}: HTTP ${imageResponse.status}. Place boot.img.gz in the website assets folder.`);
     }
-    if (!imageResponse.body) {
-      throw new Error("The browser did not provide a response stream for boot.img.gz.");
+    if (!compressedBytes.byteLength) {
+      throw new Error("The downloaded boot.img.gz is empty.");
     }
     if (typeof DecompressionStream === "undefined") {
       throw new Error("This browser does not support gzip decompression streams. Use a recent version of Chrome or Edge.");
     }
 
-    const compressedSize = Number(imageResponse.headers.get("content-length")) || 0;
+    const compressedSize = compressedBytes.byteLength;
     logger.log(
       compressedSize
         ? `Downloaded boot.img.gz (${compressedSize.toLocaleString()} compressed bytes). Decompressing...`
@@ -253,7 +328,7 @@ async function connectInstallerFirstStage() {
     let bootImageBuffer;
     try {
       bootImageBuffer = await new Response(
-        imageResponse.body.pipeThrough(new DecompressionStream("gzip"))
+        new Blob([compressedBytes]).stream().pipeThrough(new DecompressionStream("gzip"))
       ).arrayBuffer();
     } catch (error) {
       throw new Error(`Could not decompress boot.img.gz: ${error.message || String(error)}. Check that the asset is a valid gzip file.`);
@@ -276,16 +351,19 @@ async function connectInstallerFirstStage() {
       "success"
     );
     logger.log(`RAM-disk preflight: config.txt (${ramdiskConfig.byteLength} bytes) and boot.img (${bootImage.byteLength.toLocaleString()} bytes) are ready.`, "success");
+    setProgress(50, "First-stage preparation complete…");
 
     if (activeDevice.productId !== CM5_BOOT_FILTER.productId) {
       throw new Error("The selected device is not the expected BCM2712 / CM5 boot ROM.");
     }
 
-    setProgress(78, "Opening piBrick USB connection…");
+    setProgress(50, "Opening first-stage USB connection…");
     let ctx = await openBootDevice(activeDevice, logger);
-    setProgress(84, "Sending bootloader to piBrick…");
-    await sendSecondStage(ctx, bootcode, logger);
+    await sendSecondStage(ctx, bootcode, logger, (sent, total) => {
+      setPhaseProgress(50, 65, sent, total, "Sending piBrick first-stage bootloader…");
+    });
 
+    setProgress(65, "First-stage sent; waiting for second-stage device…");
     logger.log("First-stage bootloader sent. Waiting for piBrick to re-enumerate…", "warn");
     setStatus("working", "RECONNECT");
     setDevice("Waiting for piBrick second stage", "Select the newly appeared Raspberry Pi USB device to continue.");
@@ -303,9 +381,17 @@ async function connectInstallerFirstStage() {
         ctx = await openBootDevice(activeDevice, logger);
         $("stage-modal").hidden = true;
         setRunning(true);
+        setProgress(65, "Second-stage connected; starting RAM-disk transfer…");
 
-        setProgress(96, "Transferring RAM-disk boot image…");
-        await serveFiles(ctx, files, logger, abortController.signal);
+        await serveFiles(
+          ctx,
+          files,
+          logger,
+          abortController.signal,
+          (filename, sent, total, aggregateSent, aggregateTotal) => {
+            setPhaseProgress(65, 99, aggregateSent, aggregateTotal, `Sending ${filename}…`);
+          }
+        );
 
         setProgress(100, "RAM-disk boot image sent");
         setStatus("success", "INSTALLER SENT");
@@ -567,12 +653,15 @@ const EEPROM_VERSIONS_URL = `${EEPROM_FIRMWARE_BASE}/versions.txt`;
 
 async function resolveLatestEepromRelease() {
   logger.log("Checking the official Raspberry Pi CM5 EEPROM latest channel…");
-  const response = await fetch(EEPROM_VERSIONS_URL, { cache: "no-store" });
+  const { response, bytes } = await fetchWithProgress(
+    EEPROM_VERSIONS_URL, { cache: "no-store" },
+    (received, total) => setPhaseProgress(5, 10, received, total, "Checking latest CM5 EEPROM firmware…")
+  );
   if (!response.ok) {
     throw new Error(`Could not check Raspberry Pi EEPROM versions: HTTP ${response.status}.`);
   }
 
-  const versionsText = await response.text();
+  const versionsText = new TextDecoder().decode(bytes);
   const release = versionsText
     .split(/\r?\n/)
     .map(line => line.trim())
@@ -805,7 +894,7 @@ function downloadBinaryFile(bytes, filename, mimeType = "application/octet-strea
 }
 
 async function createPieepromUpdatePackage(release) {
-  setProgress(78, "Preparing EEPROM configuration…");
+  setProgress(55, "Preparing EEPROM configuration…");
   const config = getConfigForEepromImage();
   const configBytes = new TextEncoder().encode(config);
 
@@ -814,16 +903,17 @@ async function createPieepromUpdatePackage(release) {
   logger.log(`Firmware release: ${release.version} (latest channel).`);
   logger.log(`Base image: ${release.imageUrl}`);
 
-  setProgress(80, `Downloading EEPROM firmware ${release.version}…`);
-  const response = await fetch(release.imageUrl, { cache: "no-store" });
+  const { response, bytes: baseBytes } = await fetchWithProgress(
+    release.imageUrl, { cache: "no-store" },
+    (received, total) => setPhaseProgress(55, 65, received, total, `Downloading EEPROM firmware ${release.version}…`)
+  );
   if (!response.ok) {
     throw new Error(`Could not download base EEPROM image: HTTP ${response.status}.`);
   }
 
-  const baseBytes = new Uint8Array(await response.arrayBuffer());
   logger.log(`Downloaded base EEPROM image (${baseBytes.byteLength.toLocaleString()} bytes).`);
 
-  setProgress(84, "Building and verifying EEPROM image…");
+  setProgress(65, "Building and verifying EEPROM image…");
   const generated = writeEepromConfigImage(baseBytes, configBytes);
   // Match the standard unsigned Raspberry Pi recovery5 digest format:
   // SHA-256 hex digest followed by a UTC Unix timestamp.
@@ -851,14 +941,18 @@ async function createPieepromUpdatePackage(release) {
   return { image: generated, signature: signatureBytes, hash, firmwareVersion: release.version };
 }
 
-async function fetchRecoveryAsset(url, label, minimumSize = 1) {
+async function fetchRecoveryAsset(url, label, minimumSize = 1, progressRange = [80, 82]) {
   logger.log(`Downloading ${label}…`);
-  const response = await fetch(url, { cache: "no-store" });
+  const { response, bytes } = await fetchWithProgress(
+    url, { cache: "no-store" },
+    (received, total) => setPhaseProgress(
+      progressRange[0], progressRange[1], received, total, `Downloading ${label}…`
+    )
+  );
   if (!response.ok) {
     throw new Error(`Could not download ${label}: HTTP ${response.status}.`);
   }
 
-  const bytes = new Uint8Array(await response.arrayBuffer());
   if (bytes.byteLength < minimumSize) {
     const preview = new TextDecoder().decode(bytes.subarray(0, 160)).replace(/\s+/g, " ");
     throw new Error(
@@ -871,7 +965,7 @@ async function fetchRecoveryAsset(url, label, minimumSize = 1) {
 }
 
 async function loadRecovery5Files(updatePackage, bootcode, release) {
-  setProgress(87, "Preparing recovery5 payloads…");
+  setProgress(75, "Preparing recovery5 payloads…");
   const usbbootBase = "https://raw.githubusercontent.com/raspberrypi/usbboot/master/recovery5/";
   const files = new Map();
 
@@ -884,14 +978,19 @@ async function loadRecovery5Files(updatePackage, bootcode, release) {
   // Newer BCM2712 recovery.bin builds request their DDR initialization
   // components from the host during the second-stage file-server session.
   // These files live in usbboot's firmware/bootfiles.bin under 2712/.
-  setProgress(88, "Loading CM5 recovery support files…");
+  setProgress(76, "Loading CM5 recovery support files…");
   const bootfilesUrl = "https://raw.githubusercontent.com/raspberrypi/usbboot/master/firmware/bootfiles.bin";
   logger.log("Downloading official BCM2712 recovery support files (bootfiles.bin)…");
-  const bootfilesResponse = await fetch(bootfilesUrl, { cache: "no-store" });
+  const { response: bootfilesResponse, bytes: bootfilesBytes } = await fetchWithProgress(
+    bootfilesUrl, { cache: "no-store" },
+    (received, total) => setPhaseProgress(76, 80, received, total, "Downloading recovery support files…")
+  );
   if (!bootfilesResponse.ok) {
     throw new Error(`Could not download recovery support bootfiles.bin: HTTP ${bootfilesResponse.status}.`);
   }
-  const bootfilesArchive = await bootfilesResponse.arrayBuffer();
+  const bootfilesArchive = bootfilesBytes.buffer.slice(
+    bootfilesBytes.byteOffset, bootfilesBytes.byteOffset + bootfilesBytes.byteLength
+  );
   if (bootfilesArchive.byteLength < 512) {
     throw new Error("The recovery support bootfiles.bin download is empty or invalid.");
   }
@@ -921,7 +1020,8 @@ async function loadRecovery5Files(updatePackage, bootcode, release) {
   const recoveryDat = await fetchRecoveryAsset(
     release.recoveryDatUrl,
     `CM5 recovery.dat (${release.version})`,
-    1024
+    1024,
+    [80, 82]
   );
 
   // Recent CM5 recovery images use recovery.dat as a tar archive of
@@ -953,7 +1053,8 @@ async function loadRecovery5Files(updatePackage, bootcode, release) {
   const config = await fetchRecoveryAsset(
     usbbootBase + "config.txt",
     "official recovery5/config.txt",
-    16
+    16,
+    [82, 85]
   );
   files.set("config.txt", config);
   logger.log(`Loaded config.txt (${config.byteLength.toLocaleString()} bytes).`, "success");
@@ -984,7 +1085,7 @@ async function runRecovery5Update() {
   workflowActive = true;
   eepromAbortController = new AbortController();
   updateActionButtons();
-  setProgress(72, "Select the CM5 recovery device…");
+  setProgress(52, "Select the CM5 recovery device…");
 
   // Invoke requestDevice immediately from the Save click gesture so the
   // browser's WebUSB permission chooser is allowed to open.
@@ -1005,7 +1106,7 @@ async function runRecovery5Update() {
     logger.log(`Selected recovery device: VID ${eepromDevice.vendorId.toString(16).padStart(4, "0")}, PID ${eepromDevice.productId.toString(16).padStart(4, "0")}, product="${eepromDevice.productName || "unknown"}"`, "success");
 
     const secondStage = await openBootDevice(eepromDevice, logger);
-    setProgress(78, "Preparing EEPROM image…");
+    setProgress(54, "Opening recovery USB connection…");
     const release = recovery5Release;
     if (!release) throw new Error("The selected EEPROM firmware release is unavailable. Restart Edit Boot Order.");
     const updatePackage = await createPieepromUpdatePackage(release);
@@ -1013,8 +1114,12 @@ async function runRecovery5Update() {
 
     logger.log("Starting recovery5 second-stage file transfer…", "info");
     logger.log("Expected recovery5 payloads: BCM2712 DDR support files (including recoverymain), config.txt, pieeprom.bin, and pieeprom.sig.");
-    setProgress(88, "Transferring EEPROM recovery files…");
-    await serveFiles(secondStage, files, logger, eepromAbortController.signal);
+    await serveFiles(
+      secondStage, files, logger, eepromAbortController.signal,
+      (filename, sent, total, aggregateSent, aggregateTotal) => {
+        setPhaseProgress(85, 99, aggregateSent, aggregateTotal, `Transferring ${filename}…`);
+      }
+    );
 
     try {
       if (secondStage.device.open) await secondStage.device.close();
@@ -1041,7 +1146,7 @@ async function runRecovery5Update() {
     if (error.name === "NotFoundError") {
       logger.log("Recovery device selection was cancelled. The boot-order editor is ready; click Save to try again.", "warn");
       $("boot-order-modal").hidden = false;
-      setProgress(70, "Waiting for recovery device selection…");
+      setProgress(52, "Waiting for recovery device selection…");
     } else {
       logger.log(`Recovery5 second stage failed: ${error.message || String(error)}`, "error");
       setStatus("error", "RECOVERY ERROR");
@@ -1067,7 +1172,7 @@ async function startEepromFirstStage() {
   eepromRunning = true;
   updateActionButtons();
   $("eeprom-prepare-modal").hidden = true;
-  setProgress(5, "Select CM5 boot device…");
+  setProgress(2, "Select CM5 boot device…");
   setStatus("working", "EEPROM FIRST STAGE");
 
   try {
@@ -1078,24 +1183,26 @@ async function startEepromFirstStage() {
     logger.log(`USB device selected: VID ${activeDevice.vendorId.toString(16).padStart(4, "0")}, PID ${activeDevice.productId.toString(16).padStart(4, "0")}, product="${activeDevice.productName || "unknown"}"`, "success");
     await logBootOrderDiagnostics();
 
-    setProgress(18, "Checking latest CM5 EEPROM firmware…");
+    setProgress(5, "Checking latest CM5 EEPROM firmware…");
     recovery5Release = await resolveLatestEepromRelease();
     showEepromFirmwareVersion(recovery5Release);
-    setProgress(25, `Downloading recovery bootloader ${recovery5Release.version}…`);
+    setProgress(10, `Downloading recovery bootloader ${recovery5Release.version}…`);
     recovery5Bootcode = await fetchRecoveryAsset(
       recovery5Release.recoveryBinUrl,
       `Raspberry Pi recovery.bin (${recovery5Release.version})`,
-      16 * 1024
+      16 * 1024,
+      [10, 25]
     );
     logger.log(`Prepared first-stage bootloader (${recovery5Bootcode.byteLength.toLocaleString()} bytes).`, "success");
 
-    setProgress(48, "Connecting to CM5 boot ROM…");
+    setProgress(25, "Connecting to CM5 boot ROM…");
     const firstStage = await openBootDevice(activeDevice, logger);
-    setProgress(58, "Sending first-stage bootloader…");
-    await sendSecondStage(firstStage, recovery5Bootcode, logger);
+    await sendSecondStage(firstStage, recovery5Bootcode, logger, (sent, total) => {
+      setPhaseProgress(25, 50, sent, total, "Sending recovery first-stage bootloader…");
+    });
     try { if (firstStage.device.open) await firstStage.device.close(); } catch {}
 
-    setProgress(68, "First stage sent; preparing boot-order editor…");
+    setProgress(50, "First stage sent; preparing boot-order editor…");
     logger.log("Recovery5 first-stage bootloader transferred. The CM5 is re-enumerating for its second stage.", "success");
     setDevice("CM5 recovery first stage ready", "Edit the boot order, then save to connect to the recovery device.");
     setStatus("working", "EDIT BOOT ORDER");
@@ -1225,4 +1332,5 @@ $("boot-order-cancel").addEventListener("click", () => {
   logger.log("Boot-order editing cancelled. No EEPROM image was prepared or transferred.", "warn");
 });
 
+$("start").textContent = "Init Mass Storage";
 updateActionButtons();

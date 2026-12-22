@@ -39,11 +39,12 @@ export async function controlRead(device, length) {
   }, length);
 }
 
-export async function bulkWrite(ctx, bytes) {
-  const { device, interfaceNumber, outEndpoint } = ctx;
+export async function bulkWrite(ctx, bytes, onProgress) {
+  const { device, outEndpoint } = ctx;
   const ready = await controlWriteLength(device, bytes.byteLength);
   if (ready.status !== "ok") throw new Error(`RPIBOOT length setup failed: ${ready.status}`);
   let offset = 0;
+  onProgress?.(offset, bytes.byteLength);
   while (offset < bytes.byteLength) {
     const chunk = bytes.subarray(offset, Math.min(offset + 16 * 1024, bytes.byteLength));
     const result = await device.transferOut(outEndpoint, chunk);
@@ -51,6 +52,7 @@ export async function bulkWrite(ctx, bytes) {
       throw new Error(`USB bulk write failed at ${offset}: ${result.status}`);
     }
     offset += result.bytesWritten;
+    onProgress?.(offset, bytes.byteLength);
   }
   return offset;
 }
